@@ -15,6 +15,7 @@ Bentuk data:
           {"kind": "code" | "other", "code": "...", "uraian": "...",
            "entries": [
                {"kind": "code" | "other", "code": "...", "uraian": "...",
+                "tanggal": "TTTT-BB-HH",  # tanggal transaksi
                 "tax": None | 0..5,       # indeks di TAXES
                 "tax_amt": int, "jumlah": int}
            ]}
@@ -45,6 +46,23 @@ def period_label(period: str) -> str:
 
 def format_dt(dt: datetime) -> str:
     return f"{dt.day} {MONTHS_SHORT[dt.month - 1]} {dt.year} {dt:%H:%M}"
+
+
+def format_date(iso: str | None) -> str:
+    """'2026-12-05' -> '5 Des 2026'. Entri lama tanpa tanggal tampil '–'."""
+    try:
+        d = datetime.strptime(iso, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return "–"
+    return f"{d.day} {MONTHS_SHORT[d.month - 1]} {d.year}"
+
+
+def sort_entries(r: dict) -> None:
+    """Urutkan entri tiap kode induk berdasarkan tanggal transaksi (terlama di atas).
+    Tanggal yang sama tetap berurutan sesuai waktu input; entri tanpa tanggal di paling bawah.
+    Nanti di Turso: ORDER BY tanggal, id."""
+    for g in r["groups"]:
+        g["entries"].sort(key=lambda e: e.get("tanggal") or "9999-99-99")
 
 
 def rupiah(n: int) -> str:
@@ -133,6 +151,12 @@ def _make_rincian(division_id: str, period: str) -> dict:
             "kind": "other", "code": "", "uraian": "Belanja pengadaan genset cadangan",
             "tax": 0, "tax_amt": 2_200_000, "jumlah": 20_000_000,
         })
+    tgl = random.Random(f"tgl-{division_id}-{period}")
+    for g in groups:
+        for e in g["entries"]:
+            e["tanggal"] = f"{period}-{tgl.randint(1, 28):02d}"
+    r = {"groups": groups}
+    sort_entries(r)
     y, m = map(int, period.split("-"))
     updated = datetime(y, m, rnd.randint(5, 17), rnd.randint(8, 16), rnd.choice([0, 15, 30, 45]))
     return {"division_id": division_id, "period": period, "updated_at": updated, "groups": groups}
@@ -174,6 +198,7 @@ def save_rincian(r: dict) -> None:
     """Simpan rincian utuh (ganti yang lama) dan perbarui waktu ubah.
     Nanti: tulis ke Turso (hapus lalu isi ulang grup dan entri dalam satu transaksi)."""
     r = copy.deepcopy(r)
+    sort_entries(r)
     r["updated_at"] = datetime.now()
     _DB[(r["division_id"], r["period"])] = r
 
@@ -183,6 +208,30 @@ def create_rincian(division_id: str, period: str) -> dict:
     r = {"division_id": division_id, "period": period, "updated_at": datetime.now(), "groups": []}
     _DB[(division_id, period)] = r
     return copy.deepcopy(r)
+
+
+# ---------------------------------------------------------------- kata sandi yang diganti
+# Kata sandi awal tetap di secrets.toml. Kata sandi yang diganti lewat aplikasi disimpan di sini
+# (hanya hash, bukan teks asli) dan dipakai menggantikan kata sandi awal.
+# Nanti: tabel "kata_sandi" di Turso (nama_pengguna, hash).
+_PASSWORDS: dict[str, str] = {}
+
+
+def get_password(user: str) -> str | None:
+    return _PASSWORDS.get(user)
+
+
+def set_password(user: str, record: str) -> None:
+    _PASSWORDS[user] = record
+
+
+def clear_password(user: str) -> None:
+    """Hapus kata sandi yang diganti, sehingga kata sandi awal di secrets.toml berlaku lagi."""
+    _PASSWORDS.pop(user, None)
+
+
+def custom_password_users() -> set:
+    return set(_PASSWORDS)
 
 
 # ---------------------------------------------------------------- daftar kode

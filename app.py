@@ -3,8 +3,11 @@ Admin memantau, mengubah, mengunduh, dan mengelola kode semua divisi.
 
 Jalankan:  streamlit run app.py
 """
+import calendar
+import hashlib
 import hmac
-from datetime import datetime
+import os
+from datetime import date, datetime
 
 import streamlit as st
 
@@ -78,16 +81,51 @@ def secret(name: str):
         return None
 
 
+PBKDF2_ROUNDS = 200_000
+PASSWORD_MIN = 8
+
+
+def hash_password(password: str) -> str:
+    """Hash berkegaram; yang disimpan hanya hash, tidak pernah kata sandi aslinya."""
+    salt = os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ROUNDS)
+    return f"pbkdf2${PBKDF2_ROUNDS}${salt.hex()}${h.hex()}"
+
+
+def check_hash(password: str, record: str) -> bool:
+    try:
+        _, rounds, salt, h = record.split("$")
+        test = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(rounds))
+        return hmac.compare_digest(test, bytes.fromhex(h))
+    except ValueError:
+        return False
+
+
+def password_setup():
+    """(kata sandi awal dari secrets.toml per nama pengguna, apakah mode pengembangan)."""
+    divisions = {d["id"] for d in ds.list_divisions()}
+    passwords = {k: v for k, v in dict(secret("DIVISION_PASSWORDS") or {}).items() if k in divisions}
+    passwords[ADMIN_USER] = secret("ADMIN_PASSWORD")
+    # DIVISION_PASSWORD (format lama) tidak dipakai lagi, tetapi keberadaannya berarti bukan mode coba
+    dev = not any(passwords.values()) and not secret("DIVISION_PASSWORD")
+    return passwords, dev
+
+
+def password_ok(user: str, entered: str, passwords: dict) -> bool:
+    """Kata sandi yang sudah diganti (hash) didahulukan; kalau belum pernah diganti, pakai secrets.toml."""
+    record = ds.get_password(user)
+    if record:
+        return check_hash(entered, record)
+    expected = passwords.get(user)
+    return bool(expected) and hmac.compare_digest(entered.encode(), str(expected).encode())
+
+
 def require_login() -> bool:
     ss = st.session_state
     if ss.get("role"):
         return True
     divisions = {d["id"]: d["name"] for d in ds.list_divisions()}
-    passwords = dict(secret("DIVISION_PASSWORDS") or {})
-    passwords = {k: v for k, v in passwords.items() if k in divisions}
-    passwords[ADMIN_USER] = secret("ADMIN_PASSWORD")
-    # DIVISION_PASSWORD (format lama) tidak dipakai lagi, tetapi keberadaannya berarti bukan mode coba
-    dev = not any(passwords.values()) and not secret("DIVISION_PASSWORD")
+    passwords, dev = password_setup()
 
     st.title("Masuk")
     if dev:
@@ -99,8 +137,7 @@ def require_login() -> bool:
         ok = st.form_submit_button("Masuk", type="primary")
     if ok:
         known = user == ADMIN_USER or user in divisions
-        expected = passwords.get(user)
-        if known and (dev or (expected and hmac.compare_digest(entered.encode(), str(expected).encode()))):
+        if known and (dev or password_ok(user, entered, passwords)):
             ss["role"] = "admin" if user == ADMIN_USER else "divisi"
             if user != ADMIN_USER:
                 ss["div_id"] = user
@@ -108,6 +145,62 @@ def require_login() -> bool:
         else:
             st.error("Nama pengguna atau kata sandi salah.")
     return False
+
+
+@st.dialog("Atur ulang kata sandi?")
+def reset_password_dialog(user: str, name: str):
+    st.write(f"Kata sandi **{name}** akan kembali ke kata sandi awal yang diberikan admin (di secrets.toml).")
+    b1, b2 = st.columns(2)
+    if b1.button("Ya, atur ulang", type="primary", width="stretch"):
+        ds.clear_password(user)
+        st.toast("Kata sandi dikembalikan ke kata sandi awal.")
+        st.rerun()
+    if b2.button("Batal", width="stretch"):
+        st.rerun()
+
+
+def password_page(user: str):
+    ss = st.session_state
+    n = ss.get("pw_n", 0)   # naik setiap kali berhasil, supaya kolom tampil kosong lagi
+    st.title("Ganti Kata Sandi")
+    st.caption(f"Kata sandi baru minimal {PASSWORD_MIN} karakter dan dipakai mulai masuk berikutnya.")
+    if ss.pop("pw_done", False):
+        st.success("Kata sandi berhasil diganti.")
+    with st.form("pw_form"):
+        old = st.text_input("Kata sandi saat ini", type="password", key=f"pw_old_{n}")
+        new = st.text_input("Kata sandi baru", type="password", key=f"pw_new_{n}")
+        again = st.text_input("Ulangi kata sandi baru", type="password", key=f"pw_again_{n}")
+        save = st.form_submit_button("Simpan kata sandi baru", type="primary")
+    if save:
+        passwords, _ = password_setup()
+        if not password_ok(user, old, passwords):
+            st.error("Kata sandi saat ini salah.")
+        elif len(new) < PASSWORD_MIN:
+            st.error(f"Kata sandi baru minimal {PASSWORD_MIN} karakter.")
+        elif new != again:
+            st.error("Kata sandi baru dan ulangannya tidak sama.")
+        elif new == old:
+            st.error("Kata sandi baru harus berbeda dari yang lama.")
+        else:
+            ds.set_password(user, hash_password(new))
+            ss["pw_n"] = n + 1
+            ss["pw_done"] = True
+            st.rerun()
+
+    if user == ADMIN_USER:
+        st.divider()
+        st.subheader("Atur ulang kata sandi divisi")
+        st.write("Bila divisi lupa kata sandinya, kembalikan ke kata sandi awal yang tertulis di secrets.toml.")
+        custom = ds.custom_password_users()
+        for d in ds.list_divisions():
+            c1, c2, c3 = st.columns([1.5, 2, 1.5], vertical_alignment="center")
+            c1.write(f"**{d['name']}**")
+            if d["id"] in custom:
+                c2.write("Sudah diganti")
+                if c3.button("Atur ulang", key=f"pwreset-{d['id']}", width="stretch"):
+                    reset_password_dialog(d["id"], d["name"])
+            else:
+                c2.write("Kata sandi awal")
 
 
 def logout():
@@ -228,14 +321,32 @@ def group_dialog(division_id: str, period: str, gi: int | None):
         ds.save_rincian(r)
         st.toast("Kode induk tersimpan.")
         if save_more:
-            init_entry_state(None)
+            init_entry_state(period, None)
             ss["reopen"] = ("entry", new_gi)
         st.rerun()
 
 
 # ================================================================== popup: entri
-def init_entry_state(e: dict | None = None):
+def period_bounds(period: str):
+    """Hari pertama dan terakhir bulan rincian."""
+    if not ds.period_ok(period):
+        return date.today(), date.today()
+    y, m = map(int, period.split("-"))
+    return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+
+
+def default_date(period: str) -> date:
+    """Hari ini bila masih dalam bulan rincian; kalau tidak, hari terdekat di bulan itu."""
+    lo, hi = period_bounds(period)
+    return min(max(date.today(), lo), hi)
+
+
+def init_entry_state(period: str, e: dict | None = None, keep_date: date | None = None):
     ss = st.session_state
+    if e and e.get("tanggal"):
+        ss.ed_tanggal = date.fromisoformat(e["tanggal"])
+    else:
+        ss.ed_tanggal = keep_date or default_date(period)
     ss.ed_code = None if e is None else (OTHER if e["kind"] == "other" else e["code"])
     ss.ed_uraian = e["uraian"] if e else ""
     ss.ed_auto = ""
@@ -248,6 +359,10 @@ def init_entry_state(e: dict | None = None):
 @st.dialog("Entri", width="large")
 def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
     ss = st.session_state
+    lo, hi = period_bounds(period)
+    lo, hi = min(lo, ss.ed_tanggal), max(hi, ss.ed_tanggal)   # jangan sampai tanggal lama keluar dari batas
+    st.columns([1, 2])[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
+                                     format="DD/MM/YYYY")
     code_select("Kode Sub Kegiatan", division_id, "sub", "ed")
     st.text_area("Uraian Pengeluaran", key="ed_uraian",
                  help="Terisi otomatis setelah memilih kode, dan masih bisa diubah.")
@@ -281,6 +396,7 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
         entry = {"kind": "other" if ss.ed_code == OTHER else "code",
                  "code": "" if ss.ed_code == OTHER else ss.ed_code,
                  "uraian": ss.ed_uraian.strip(),
+                 "tanggal": ss.ed_tanggal.isoformat(),
                  "tax": TAXES.index(ss.ed_tax) if has_tax else None,
                  "tax_amt": int(ss.ed_taxamt) if has_tax else 0,
                  "jumlah": int(ss.ed_jumlah)}
@@ -292,7 +408,7 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
         ds.save_rincian(r)
         st.toast("Entri tersimpan.")
         if save_more:
-            init_entry_state(None)
+            init_entry_state(period, None, keep_date=ss.ed_tanggal)   # tanggal terakhir dipakai lagi
             ss["reopen"] = ("entry", gi)
         st.rerun()
 
@@ -343,7 +459,7 @@ def edit_body(division_id: str, period: str, r: dict):
 
             a = st.columns([1.3, 1, 0.6, 0.6, 1])
             if a[0].button("+ Tambah entri", key=f"add-{gi}", type="primary", width="stretch"):
-                init_entry_state(None)
+                init_entry_state(period, None)
                 entry_dialog(division_id, period, gi, None)
             if a[1].button("Ubah kode induk", key=f"gedit-{gi}", width="stretch"):
                 init_group_state(g)
@@ -369,33 +485,26 @@ def edit_body(division_id: str, period: str, r: dict):
                 st.caption("Belum ada entri di kode induk ini.")
                 continue
 
-            hdr = st.columns([0.6, 2.2, 2.8, 1.7, 1.7, 3])
-            for c, t in zip(hdr, ["No.", "Kode Sub Kegiatan", "Uraian Pengeluaran", "Pajak", "Jumlah", ""]):
+            widths = [0.65, 1.6, 2.1, 2.4, 1.6, 1.7, 1.4]
+            hdr = st.columns(widths)
+            for c, t in zip(hdr, ["No.", "Tanggal", "Kode Sub Kegiatan", "Uraian Pengeluaran", "Pajak", "Jumlah", ""]):
                 if t:
                     c.markdown(f"**{t}**")
 
             stripe_rows(f"entry-{gi}", n)
             for ei, e in enumerate(g["entries"]):
                 no += 1
-                row = st.container(key=f"entry-{gi}-{ei}").columns([0.6, 2.2, 2.8, 1.7, 1.7, 3])
+                row = st.container(key=f"entry-{gi}-{ei}").columns(widths)
                 row[0].write(str(no))
-                row[1].markdown(code_text(e, ds.list_codes(division_id, "sub")))
-                row[2].write(e["uraian"])
-                row[3].write(f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–")
-                row[4].write(ds.rupiah(e["jumlah"]))
-                act = [*row[5].columns(2), *row[5].columns(2)]   # 2 x 2 agar tulisan tidak terpotong
-                if act[0].button("↑ Naik", key=f"eup-{gi}-{ei}", disabled=ei == 0, width="stretch"):
-                    swap(g["entries"], ei, -1)
-                    ds.save_rincian(r)
-                    st.rerun()
-                if act[1].button("↓ Turun", key=f"edn-{gi}-{ei}", disabled=ei == n - 1, width="stretch"):
-                    swap(g["entries"], ei, 1)
-                    ds.save_rincian(r)
-                    st.rerun()
-                if act[2].button("Ubah", key=f"eedit-{gi}-{ei}", width="stretch"):
-                    init_entry_state(e)
+                row[1].write(ds.format_date(e.get("tanggal")))
+                row[2].markdown(code_text(e, ds.list_codes(division_id, "sub")))
+                row[3].write(e["uraian"])
+                row[4].write(f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–")
+                row[5].write(ds.rupiah(e["jumlah"]))
+                if row[6].button("Ubah", key=f"eedit-{gi}-{ei}", width="stretch"):
+                    init_entry_state(period, e)
                     entry_dialog(division_id, period, gi, ei)
-                with act[3].popover("Hapus", width="stretch"):
+                with row[6].popover("Hapus", width="stretch"):
                     st.write("Hapus entri ini?")
                     if st.button("Ya, hapus", key=f"edel-{gi}-{ei}", type="primary"):
                         g["entries"].pop(ei)
@@ -668,6 +777,7 @@ def show_details(r: dict):
             no += 1
             rows.append({
                 "No.": no,
+                "Tanggal": ds.format_date(e.get("tanggal")),
                 "Kode Sub Kegiatan": code_text(e, ds.list_codes(r["division_id"], "sub")),
                 "Uraian Pengeluaran": e["uraian"],
                 "Pajak": f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–",
@@ -776,7 +886,8 @@ def dashboard(divisions, div_name):
         cols[6].button("Unduh Excel", disabled=True, key=f"dl-x-{d['id']}", width="stretch")
 
 
-PAGES = {"admin": ["Rincian Divisi", "Daftar Kode"], "divisi": ["Rincian", "Daftar Kode"]}
+PW_PAGE = "Ganti Kata Sandi"
+PAGES = {"admin": ["Rincian Divisi", "Daftar Kode", PW_PAGE], "divisi": ["Rincian", "Daftar Kode", PW_PAGE]}
 
 
 def pick_codes(division_id: str):
@@ -803,7 +914,8 @@ def main():
         st.rerun()
 
     st.sidebar.write(f"Masuk sebagai: **{div_name[mine] if role == 'divisi' else 'Admin'}**")
-    pages = PAGES[role]
+    _, dev = password_setup()
+    pages = [p for p in PAGES[role] if not (dev and p == PW_PAGE)]   # mode pengembangan: tak ada kata sandi
     page = ss.get("page", pages[0])
     for name in pages:
         nested = role == "admin" and name == "Daftar Kode"   # punya sub-menu per divisi
@@ -821,6 +933,9 @@ def main():
     st.sidebar.divider()
     st.sidebar.button("Keluar", on_click=logout, width="stretch")
 
+    if page == PW_PAGE:
+        password_page(ADMIN_USER if role == "admin" else mine)
+        return
     if page == "Daftar Kode":
         division_id = mine if role == "divisi" else chosen
         codes_page(division_id, div_name[division_id])

@@ -8,6 +8,7 @@ Aturan format (sama dengan versi halaman HTML):
 - Baris total: SUM tiap kolom pajak, dan JUMLAH = jumlah baris induk (rumus asli).
 """
 import re
+from datetime import date
 from io import BytesIO
 
 from openpyxl import Workbook
@@ -24,11 +25,11 @@ RED = PatternFill(fill_type="solid", fgColor="FF0000")
 HATCH = PatternFill(fill_type="lightUp", fgColor="808080", bgColor="FFFFFF")
 ACC_TAX = '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)'
 ACC_RP = '_("Rp"* #,##0_);_("Rp"* (#,##0);_("Rp"* "-"_);_(@_)'
-WIDTHS = [6, 24, 62, 15, 15, 15, 15, 15, 15, 22]
+WIDTHS = [6, 24, 62, 15, 15, 15, 15, 15, 15, 22, 16]   # kolom K = TANGGAL
 
 
 def _style_row(ws, r, top, bottom):
-    for c in range(1, 11):
+    for c in range(1, 12):
         cell = ws.cell(row=r, column=c)
         cell.font = FONT
         cell.border = Border(left=THIN, right=THIN, top=top, bottom=bottom)
@@ -36,6 +37,8 @@ def _style_row(ws, r, top, bottom):
             cell.number_format = ACC_TAX
         if c == 10:
             cell.number_format = ACC_RP
+        if c == 11:
+            cell.number_format = "dd/mm/yyyy"
 
 
 def _fill_sheet(ws, rincian: dict) -> None:
@@ -44,7 +47,7 @@ def _fill_sheet(ws, rincian: dict) -> None:
         ws.column_dimensions[chr(64 + i)].width = w
 
     # Header
-    headers = ["No.", "Kode Rek\nSub Keg", "URAIAN PENGELUARAN", *TAXES, "JUMLAH"]
+    headers = ["No.", "Kode Rek\nSub Keg", "URAIAN PENGELUARAN", *TAXES, "JUMLAH", "TANGGAL"]
     for c, text in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=c, value=text)
         cell.font = FONT
@@ -62,7 +65,7 @@ def _fill_sheet(ws, rincian: dict) -> None:
         if gi > 0:
             r += 1
             _style_row(ws, r, DOT, DOT)
-            for c in range(1, 11):
+            for c in range(1, 12):
                 ws.cell(row=r, column=c).fill = HATCH
             ws.row_dimensions[r].height = 7
 
@@ -94,8 +97,11 @@ def _fill_sheet(ws, rincian: dict) -> None:
             if e.get("tax") is not None:
                 ws.cell(row=r, column=4 + e["tax"], value=e["tax_amt"])
             ws.cell(row=r, column=10, value=e["jumlah"])
+            if e.get("tanggal"):   # tanggal asli (bukan teks), supaya bisa diurutkan dan disaring di Excel
+                ws.cell(row=r, column=11, value=date.fromisoformat(e["tanggal"]))
             for c in range(4, 11):
                 ws.cell(row=r, column=c).alignment = Alignment(vertical="center")
+            ws.cell(row=r, column=11).alignment = Alignment(horizontal="center", vertical="center")
             if e["kind"] == "other":
                 ws.cell(row=r, column=2).fill = RED
 
