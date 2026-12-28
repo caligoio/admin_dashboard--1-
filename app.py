@@ -129,11 +129,16 @@ SESSION_DAYS = 7
 def cookie_script(token: str | None):
     """Simpan (atau hapus, bila token None) cookie sesi di browser. Streamlit hanya bisa membaca cookie,
     jadi ditulis lewat sedikit JavaScript."""
+    value = f"{SESSION_COOKIE}={token or ''}; Max-Age={SESSION_DAYS * 86400 if token else 0}; Path=/; SameSite=Lax"
     js = f"""<script>
     (function () {{   // dibungkus fungsi: skrip ini bisa berjalan berkali-kali di halaman yang sama
-      var w = window.parent || window;
-      var secure = w.location.protocol === 'https:' ? '; Secure' : '';
-      w.document.cookie = "{SESSION_COOKIE}={token or ''}; Max-Age={SESSION_DAYS * 86400 if token else 0}; Path=/; SameSite=Lax" + secure;
+      function put(w) {{
+        try {{ w.document.cookie = "{value}" + (w.location.protocol === 'https:' ? '; Secure' : ''); }} catch (e) {{}}
+      }}
+      put(window);   // skrip st.html berjalan di halaman aplikasi sendiri
+      // Versi Streamlit lama memakai iframe yang tidak boleh menulis cookie; lewat halaman induknya.
+      // (Bila halaman induk berasal dari alamat lain, browser menolak dan itu diabaikan.)
+      if (window.parent && window.parent !== window) put(window.parent);
     }})();
     </script>"""
     # Kunci acak: setiap pemanggilan menjadi elemen baru, sehingga skripnya pasti dijalankan lagi
