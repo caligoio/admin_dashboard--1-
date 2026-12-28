@@ -12,6 +12,13 @@ from datetime import date, datetime
 import streamlit as st
 
 import data_source as ds
+
+# Streamlit Cloud kadang masih menyimpan data_source.py versi lama di memori setelah file diperbarui,
+# sehingga app.py baru memanggil fungsi lama dan error. Bila versinya tidak cocok, muat ulang dari file.
+DATA_VERSION_NEEDED = 1
+if getattr(ds, "DATA_VERSION", 0) < DATA_VERSION_NEEDED:
+    import importlib
+    ds = importlib.reload(ds)
 from excel_export import TAXES, build_combined_bytes, build_workbook_bytes
 
 st.set_page_config(page_title="Dashboard Admin Rincian", page_icon="📊", layout="wide")
