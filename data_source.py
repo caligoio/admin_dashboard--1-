@@ -1,11 +1,12 @@
-"""Lapisan data untuk dashboard admin.
+"""Lapisan data: semua data disimpan di database Turso (libSQL).
 
-SAAT INI: data contoh (dummy) yang dibuat di memori.
-NANTI: ganti isi fungsi-fungsi di bawah (list_divisions, list_rincian) dengan
-query ke Turso. Bentuk data yang dikembalikan harus tetap sama, sehingga
-app.py dan excel_export.py tidak perlu diubah.
+Pengaturan (di .streamlit/secrets.toml, atau variabel lingkungan dengan nama yang sama):
+  TURSO_DATABASE_URL = "libsql://nama-db-akun.turso.io"
+  TURSO_AUTH_TOKEN   = "..."
+Bila belum diatur, aplikasi memakai file SQLite lokal (rincian_lokal.db) untuk percobaan.
+File itu BUKAN tempat penyimpanan tetap saat aplikasi di-hosting (hilang saat server dibuat ulang).
 
-Bentuk data:
+Bentuk data yang dipakai app.py dan excel_export.py:
   division = {"id": "egov", "name": "EGOV"}
   rincian  = {
       "division_id": "egov",
@@ -23,13 +24,38 @@ Bentuk data:
   }
 """
 import copy
-import random
+import json
+import os
 import re
-from datetime import datetime
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+
+import requests
 
 MONTHS_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
              "Agustus", "September", "Oktober", "November", "Desember"]
 MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+# Divisi: id = nama pengguna untuk masuk (huruf kecil), name = nama yang ditampilkan.
+# Untuk menambah divisi, tambahkan di sini lalu buat kata sandinya di secrets.toml.
+_DIVISIONS = [{"id": n.lower(), "name": n}
+              for n in ["EGOV", "SANDI", "SEKRETARIAT", "TIK", "PKP", "STATISTIK", "PLIP"]]
+
+
+# ================================================================== waktu
+try:
+    from zoneinfo import ZoneInfo
+    _TZ = ZoneInfo("Asia/Jakarta")
+except Exception:  # paket tzdata tidak ada (misalnya di Windows)
+    _TZ = timezone(timedelta(hours=7))
+
+
+def now() -> datetime:
+    """Waktu sekarang di WIB (server hosting biasanya memakai UTC)."""
+    return datetime.now(_TZ).replace(tzinfo=None)
 
 
 def period_ok(period) -> bool:
@@ -49,7 +75,7 @@ def format_dt(dt: datetime) -> str:
 
 
 def format_date(iso: str | None) -> str:
-    """'2026-12-05' -> '5 Des 2026'. Entri lama tanpa tanggal tampil '–'."""
+    """'2026-12-05' -> '5 Des 2026'. Entri tanpa tanggal tampil '–'."""
     try:
         d = datetime.strptime(iso, "%Y-%m-%d")
     except (TypeError, ValueError):
@@ -57,19 +83,11 @@ def format_date(iso: str | None) -> str:
     return f"{d.day} {MONTHS_SHORT[d.month - 1]} {d.year}"
 
 
-def sort_entries(r: dict) -> None:
-    """Urutkan entri tiap kode induk berdasarkan tanggal transaksi (terlama di atas).
-    Tanggal yang sama tetap berurutan sesuai waktu input; entri tanpa tanggal di paling bawah.
-    Nanti di Turso: ORDER BY tanggal, id."""
-    for g in r["groups"]:
-        g["entries"].sort(key=lambda e: e.get("tanggal") or "9999-99-99")
-
-
 def rupiah(n: int) -> str:
     return "Rp " + f"{n:,}".replace(",", ".")
 
 
-# ---------------------------------------------------------------- hitungan
+# ================================================================== hitungan
 def group_subtotal(g: dict) -> int:
     return sum(e["jumlah"] for e in g["entries"])
 
@@ -82,200 +100,317 @@ def total_jumlah(r: dict) -> int:
     return sum(group_subtotal(g) for g in r["groups"])
 
 
-# ---------------------------------------------------------------- daftar kode (dummy)
-# Nanti dipindah ke database; "name" tampil di dropdown, "code" masuk ke Excel.
-PARENT_CODES = [
-    {"code": "5.1.03.01.001.0001.", "name": "Belanja Modal Bangunan Gedung Kantor"},
-    {"code": "5.1.03.01.001.0002.", "name": "Belanja Modal Peralatan dan Mesin"},
-    {"code": "5.1.03.02.001.0001.", "name": "Belanja Modal Jalan Lingkungan"},
-    {"code": "5.1.03.02.001.0002.", "name": "Belanja Modal Jaringan Irigasi"},
+def sort_entries(r: dict) -> None:
+    """Urutkan entri tiap kode induk berdasarkan tanggal transaksi (terlama di atas).
+    Tanggal yang sama tetap berurutan sesuai waktu input; entri tanpa tanggal di paling bawah."""
+    for g in r["groups"]:
+        g["entries"].sort(key=lambda e: e.get("tanggal") or "9999-99-99")
+
+
+# ================================================================== koneksi database
+class _Sqlite:
+    """SQLite lokal, untuk percobaan tanpa Turso."""
+    name = "lokal"
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def query(self, sql: str, args=()) -> list:
+        with closing(sqlite3.connect(self.path, timeout=30)) as c:
+            return c.execute(sql, args).fetchall()
+
+    def run(self, stmts: list) -> None:
+        """Jalankan beberapa perintah sebagai satu transaksi: semua berhasil atau tidak sama sekali."""
+        with closing(sqlite3.connect(self.path, timeout=30)) as c:
+            with c:   # commit bila berhasil, rollback bila ada galat
+                for sql, args in stmts:
+                    c.execute(sql, args)
+
+
+def _enc(v) -> dict:
+    if v is None:
+        return {"type": "null"}
+    if isinstance(v, (bool, int)):
+        return {"type": "integer", "value": str(int(v))}
+    if isinstance(v, float):
+        return {"type": "float", "value": v}
+    return {"type": "text", "value": str(v)}
+
+
+def _dec(cell: dict):
+    t = cell.get("type")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(cell["value"])
+    if t == "float":
+        return float(cell["value"])
+    return cell.get("value")
+
+
+class _Turso:
+    """Turso lewat HTTP (protokol Hrana v2). Tidak perlu pustaka tambahan selain requests."""
+    name = "turso"
+
+    def __init__(self, url: str, token: str):
+        if url.startswith("libsql://"):
+            url = "https://" + url[len("libsql://"):]
+        self.endpoint = url.rstrip("/") + "/v2/pipeline"
+        self.http = requests.Session()
+        self.http.headers.update({"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+
+    def _post(self, requests_: list) -> list:
+        resp = self.http.post(self.endpoint, data=json.dumps({"requests": [*requests_, {"type": "close"}]}),
+                              timeout=30)
+        if resp.status_code == 401:
+            raise RuntimeError("Turso menolak token (TURSO_AUTH_TOKEN salah atau kedaluwarsa).")
+        resp.raise_for_status()
+        results = resp.json()["results"]
+        for r in results:
+            if r["type"] == "error":
+                raise RuntimeError(r["error"]["message"])
+        return results
+
+    @staticmethod
+    def _stmt(sql, args):
+        return {"sql": sql, "args": [_enc(a) for a in args]}
+
+    def query(self, sql: str, args=()) -> list:
+        res = self._post([{"type": "execute", "stmt": self._stmt(sql, args)}])
+        return [tuple(_dec(c) for c in row) for row in res[0]["response"]["result"]["rows"]]
+
+    def run(self, stmts: list) -> None:
+        """Satu transaksi: BEGIN, semua perintah berurutan, COMMIT; ROLLBACK bila ada yang gagal."""
+        steps = [{"stmt": {"sql": "BEGIN"}}]
+        for i, (sql, args) in enumerate(stmts):
+            steps.append({"stmt": self._stmt(sql, args), "condition": {"type": "ok", "step": i}})
+        n = len(steps)
+        steps.append({"stmt": {"sql": "COMMIT"}, "condition": {"type": "ok", "step": n - 1}})
+        steps.append({"stmt": {"sql": "ROLLBACK"},
+                      "condition": {"type": "not", "cond": {"type": "ok", "step": n}}})
+        res = self._post([{"type": "batch", "batch": {"steps": steps}}])
+        result = res[0]["response"]["result"]
+        errors = [e for e in result["step_errors"] if e]
+        if errors or result["step_results"][n] is None:
+            raise RuntimeError(errors[0]["message"] if errors else "Transaksi dibatalkan.")
+
+
+_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS rincian (
+         division_id TEXT NOT NULL, period TEXT NOT NULL, updated_at TEXT NOT NULL,
+         PRIMARY KEY (division_id, period))""",
+    """CREATE TABLE IF NOT EXISTS groups (
+         division_id TEXT NOT NULL, period TEXT NOT NULL, pos INTEGER NOT NULL,
+         kind TEXT NOT NULL, code TEXT NOT NULL, uraian TEXT NOT NULL,
+         PRIMARY KEY (division_id, period, pos))""",
+    """CREATE TABLE IF NOT EXISTS entries (
+         division_id TEXT NOT NULL, period TEXT NOT NULL, group_pos INTEGER NOT NULL, pos INTEGER NOT NULL,
+         kind TEXT NOT NULL, code TEXT NOT NULL, uraian TEXT NOT NULL, tanggal TEXT,
+         tax INTEGER, tax_amt INTEGER NOT NULL, jumlah INTEGER NOT NULL,
+         PRIMARY KEY (division_id, period, group_pos, pos))""",
+    """CREATE TABLE IF NOT EXISTS codes (
+         division_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+         PRIMARY KEY (division_id, kind, code))""",
+    """CREATE TABLE IF NOT EXISTS passwords (username TEXT PRIMARY KEY, hash TEXT NOT NULL)""",
 ]
-SUB_CODES = [
-    {"code": "5.1.03.01.001.0001.001.", "name": "Belanja Bahan Bangunan"},
-    {"code": "5.1.03.01.001.0001.002.", "name": "Belanja Upah Tukang"},
-    {"code": "5.1.03.01.001.0001.003.", "name": "Belanja Jasa Konsultan Pengawas"},
-    {"code": "5.1.03.01.001.0001.004.", "name": "Belanja Material Listrik"},
-    {"code": "5.1.03.01.001.0001.005.", "name": "Belanja Cat dan Pelapis"},
-    {"code": "5.1.03.01.001.0001.006.", "name": "Belanja Sewa Peralatan"},
-    {"code": "5.1.03.01.001.0001.007.", "name": "Belanja Perizinan dan Administrasi"},
-]
+
+_lock = threading.Lock()
+_conn = None
 
 
-# ---------------------------------------------------------------- data contoh
-_PARENTS = [
-    ("5.1.03.01.001.0001.", "Belanja Modal Bangunan Gedung Kantor"),
-    ("5.1.03.01.001.0002.", "Belanja Modal Peralatan dan Mesin"),
-    ("5.1.03.02.001.0001.", "Belanja Modal Jalan Lingkungan"),
-]
-_SUBS = [
-    ("5.1.03.01.001.0001.001.", "Belanja Bahan Bangunan"),
-    ("5.1.03.01.001.0001.002.", "Belanja Upah Tukang"),
-    ("5.1.03.01.001.0001.003.", "Belanja Jasa Konsultan Pengawas"),
-    ("5.1.03.01.001.0001.004.", "Belanja Material Listrik"),
-    ("5.1.03.01.001.0001.005.", "Belanja Cat dan Pelapis"),
-]
-
-# id = nama pengguna untuk masuk (huruf kecil), name = nama divisi yang ditampilkan
-_DIVISIONS = [{"id": n.lower(), "name": n}
-              for n in ["EGOV", "SANDI", "SEKRETARIAT", "TIK", "PKP", "STATISTIK", "PLIP"]]
-
-# Periode yang ada per divisi (data contoh; PLIP belum mengisi periode terbaru)
-_PERIODS_BY_DIVISION = {
-    "egov": ["2026-12", "2026-11", "2026-10"],
-    "sandi": ["2026-12", "2026-11"],
-    "sekretariat": ["2026-12", "2026-11", "2026-10"],
-    "tik": ["2026-12", "2026-11", "2026-10"],
-    "pkp": ["2026-12", "2026-11"],
-    "statistik": ["2026-12", "2026-11", "2026-10"],
-    "plip": ["2026-11", "2026-10"],
-}
+def _setting(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        import streamlit as st
+        return st.secrets.get(name) or None
+    except Exception:  # secrets.toml belum dibuat
+        return None
 
 
-def _make_rincian(division_id: str, period: str) -> dict:
-    rnd = random.Random(f"{division_id}-{period}")
-    groups = []
-    for code, name in rnd.sample(_PARENTS, rnd.randint(1, 3)):
-        entries = []
-        for sc, sn in rnd.sample(_SUBS, rnd.randint(1, 4)):
-            tax = rnd.choice([None, None, 0, 1, 3])
-            jumlah = rnd.randint(5, 150) * 100_000
-            entries.append({
-                "kind": "code", "code": sc, "uraian": sn,
-                "tax": tax, "tax_amt": int(jumlah * 0.11) if tax is not None else 0,
-                "jumlah": jumlah,
-            })
-        groups.append({"kind": "code", "code": code, "uraian": name, "entries": entries})
-    # Contoh kode "Lainnya" di satu divisi, supaya terlihat merah di Excel
-    if division_id == "tik" and period == "2026-12":
-        groups[0]["entries"].append({
-            "kind": "other", "code": "", "uraian": "Belanja pengadaan genset cadangan",
-            "tax": 0, "tax_amt": 2_200_000, "jumlah": 20_000_000,
-        })
-    tgl = random.Random(f"tgl-{division_id}-{period}")
-    for g in groups:
-        for e in g["entries"]:
-            e["tanggal"] = f"{period}-{tgl.randint(1, 28):02d}"
-    r = {"groups": groups}
-    sort_entries(r)
-    y, m = map(int, period.split("-"))
-    updated = datetime(y, m, rnd.randint(5, 17), rnd.randint(8, 16), rnd.choice([0, 15, 30, 45]))
-    return {"division_id": division_id, "period": period, "updated_at": updated, "groups": groups}
+def _db():
+    """Koneksi database (dibuat sekali; tabel dibuat bila belum ada)."""
+    global _conn
+    if _conn is None:
+        with _lock:
+            if _conn is None:
+                url, token = _setting("TURSO_DATABASE_URL"), _setting("TURSO_AUTH_TOKEN")
+                db = _Turso(url, token or "") if url else _Sqlite(
+                    os.path.join(os.path.dirname(os.path.abspath(__file__)), "rincian_lokal.db"))
+                db.run([(sql, ()) for sql in _SCHEMA])
+                _conn = db
+    return _conn
 
 
-_DB = {(d, p): _make_rincian(d, p) for d, ps in _PERIODS_BY_DIVISION.items() for p in ps}
+def init() -> None:
+    """Sambungkan ke database sekarang (dipanggil saat aplikasi mulai, agar galat langsung terlihat)."""
+    _db()
 
 
-# Daftar kode terpisah per divisi: {division_id: {"induk": [...], "sub": [...]}}
-# Data contoh: tiap divisi hanya berisi kode yang dipakai di rincian contohnya sendiri.
-def _seed_codes(division_id: str) -> dict:
-    groups = [g for (d, _), r in _DB.items() if d == division_id for g in r["groups"]]
-    parents = {g["code"] for g in groups}
-    subs = {e["code"] for g in groups for e in g["entries"]}
-    return {"induk": [dict(c) for c in PARENT_CODES if c["code"] in parents],
-            "sub": [dict(c) for c in SUB_CODES if c["code"] in subs]}
+def backend_name() -> str:
+    """'turso' atau 'lokal'."""
+    return _db().name
 
 
-_CODES = {d["id"]: _seed_codes(d["id"]) for d in _DIVISIONS}
+# ================================================================== cache
+# Streamlit menjalankan ulang skrip pada setiap klik; tanpa cache setiap baris tabel
+# akan memanggil database lewat internet. Cache dikosongkan setiap ada perubahan data.
+_cache: dict = {}
+_CACHE_TTL = 30   # detik; batas basi bila data diubah dari luar aplikasi
 
 
-# ---------------------------------------------------------------- antarmuka
+def _cached(fn):
+    def wrapper(*args):
+        key = (fn.__name__, args)
+        hit = _cache.get(key)
+        if hit and time.monotonic() - hit[0] < _CACHE_TTL:
+            return copy.deepcopy(hit[1])
+        value = fn(*args)
+        _cache[key] = (time.monotonic(), copy.deepcopy(value))
+        return value
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+def _write(stmts: list) -> None:
+    try:
+        _db().run(stmts)
+    finally:
+        _cache.clear()
+
+
+# ================================================================== divisi dan rincian
 def list_divisions() -> list[dict]:
     return list(_DIVISIONS)
 
 
+def _load(where: str = "", args=()) -> list[dict]:
+    db = _db()
+    rows = db.query(f"SELECT division_id, period, updated_at FROM rincian {where}", args)
+    out = {(d, p): {"division_id": d, "period": p, "updated_at": datetime.fromisoformat(u), "groups": []}
+           for d, p, u in rows}
+    for d, p, pos, kind, code, uraian in db.query(
+            f"SELECT division_id, period, pos, kind, code, uraian FROM groups {where} ORDER BY pos", args):
+        if (d, p) in out:
+            out[(d, p)]["groups"].append({"kind": kind, "code": code, "uraian": uraian, "entries": []})
+    for d, p, gpos, kind, code, uraian, tgl, tax, tax_amt, jumlah in db.query(
+            "SELECT division_id, period, group_pos, kind, code, uraian, tanggal, tax, tax_amt, jumlah "
+            f"FROM entries {where} ORDER BY group_pos, pos", args):
+        if (d, p) in out and gpos < len(out[(d, p)]["groups"]):
+            out[(d, p)]["groups"][gpos]["entries"].append({
+                "kind": kind, "code": code, "uraian": uraian, "tanggal": tgl,
+                "tax": tax, "tax_amt": tax_amt, "jumlah": jumlah})
+    return list(out.values())
+
+
+@_cached
 def list_rincian() -> list[dict]:
     """Semua rincian (semua divisi, semua periode), terbaru lebih dulu."""
-    return sorted(_DB.values(), key=lambda r: (r["period"], r["division_id"]), reverse=True)
+    return sorted(_load(), key=lambda r: (r["period"], r["division_id"]), reverse=True)
 
 
+@_cached
 def get_rincian(division_id: str, period: str) -> dict | None:
     """Satu rincian (salinan, aman diubah). None bila belum ada."""
-    r = _DB.get((division_id, period))
-    return copy.deepcopy(r) if r else None
+    found = _load("WHERE division_id = ? AND period = ?", (division_id, period))
+    return found[0] if found else None
 
 
 def save_rincian(r: dict) -> None:
-    """Simpan rincian utuh (ganti yang lama) dan perbarui waktu ubah.
-    Nanti: tulis ke Turso (hapus lalu isi ulang grup dan entri dalam satu transaksi)."""
+    """Simpan rincian utuh (ganti yang lama) dan perbarui waktu ubah, dalam satu transaksi."""
     r = copy.deepcopy(r)
     sort_entries(r)
-    r["updated_at"] = datetime.now()
-    _DB[(r["division_id"], r["period"])] = r
+    d, p = r["division_id"], r["period"]
+    stmts = [("DELETE FROM entries WHERE division_id = ? AND period = ?", (d, p)),
+             ("DELETE FROM groups WHERE division_id = ? AND period = ?", (d, p)),
+             ("INSERT OR REPLACE INTO rincian (division_id, period, updated_at) VALUES (?, ?, ?)",
+              (d, p, now().isoformat(timespec="seconds")))]
+    for gi, g in enumerate(r["groups"]):
+        stmts.append(("INSERT INTO groups (division_id, period, pos, kind, code, uraian) VALUES (?, ?, ?, ?, ?, ?)",
+                      (d, p, gi, g["kind"], g["code"], g["uraian"])))
+        for ei, e in enumerate(g["entries"]):
+            stmts.append(("INSERT INTO entries (division_id, period, group_pos, pos, kind, code, uraian, tanggal, "
+                          "tax, tax_amt, jumlah) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (d, p, gi, ei, e["kind"], e["code"], e["uraian"], e.get("tanggal"),
+                           e.get("tax"), e.get("tax_amt", 0), e["jumlah"])))
+    _write(stmts)
 
 
 def create_rincian(division_id: str, period: str) -> dict:
-    """Buat rincian kosong untuk divisi dan periode tertentu."""
-    r = {"division_id": division_id, "period": period, "updated_at": datetime.now(), "groups": []}
-    _DB[(division_id, period)] = r
-    return copy.deepcopy(r)
+    """Buat rincian kosong untuk divisi dan periode tertentu (bila sudah ada, dibiarkan)."""
+    _write([("INSERT OR IGNORE INTO rincian (division_id, period, updated_at) VALUES (?, ?, ?)",
+             (division_id, period, now().isoformat(timespec="seconds")))])
+    return get_rincian(division_id, period)
 
 
-# ---------------------------------------------------------------- kata sandi yang diganti
-# Kata sandi awal tetap di secrets.toml. Kata sandi yang diganti lewat aplikasi disimpan di sini
-# (hanya hash, bukan teks asli) dan dipakai menggantikan kata sandi awal.
-# Nanti: tabel "kata_sandi" di Turso (nama_pengguna, hash).
-_PASSWORDS: dict[str, str] = {}
-
-
-def get_password(user: str) -> str | None:
-    return _PASSWORDS.get(user)
-
-
-def set_password(user: str, record: str) -> None:
-    _PASSWORDS[user] = record
-
-
-def clear_password(user: str) -> None:
-    """Hapus kata sandi yang diganti, sehingga kata sandi awal di secrets.toml berlaku lagi."""
-    _PASSWORDS.pop(user, None)
-
-
-def custom_password_users() -> set:
-    return set(_PASSWORDS)
-
-
-# ---------------------------------------------------------------- daftar kode
-def _code_list(division_id: str, kind: str) -> list:
-    return _CODES.setdefault(division_id, {"induk": [], "sub": []})[kind]
-
-
+# ================================================================== daftar kode (terpisah per divisi)
+@_cached
 def list_codes(division_id: str, kind: str) -> list[dict]:
-    """Daftar kode ("induk" atau "sub") milik satu divisi (salinan).
-    Nanti: SELECT ... WHERE division_id = ? di Turso."""
-    return copy.deepcopy(_code_list(division_id, kind))
+    """Daftar kode ("induk" atau "sub") milik satu divisi, urut sesuai waktu ditambahkan."""
+    rows = _db().query("SELECT code, name FROM codes WHERE division_id = ? AND kind = ? ORDER BY rowid",
+                       (division_id, kind))
+    return [{"code": c, "name": n} for c, n in rows]
+
+
+def _exists(division_id: str, kind: str, code: str) -> bool:
+    return bool(_db().query("SELECT 1 FROM codes WHERE division_id = ? AND kind = ? AND code = ?",
+                            (division_id, kind, code)))
 
 
 def add_code(division_id: str, kind: str, code: str, name: str) -> str | None:
-    """Tambah kode ke daftar divisi. Mengembalikan pesan galat, atau None bila berhasil.
-    Nanti: INSERT ke tabel kode di Turso."""
+    """Tambah kode ke daftar divisi. Mengembalikan pesan galat, atau None bila berhasil."""
     code, name = code.strip(), name.strip()
     if not code or not name:
         return "Kode dan uraian wajib diisi."
-    lst = _code_list(division_id, kind)
-    if any(c["code"] == code for c in lst):
+    if _exists(division_id, kind, code):
         return "Kode ini sudah ada di daftar."
-    lst.append({"code": code, "name": name})
+    try:
+        _write([("INSERT INTO codes (division_id, kind, code, name) VALUES (?, ?, ?, ?)",
+                 (division_id, kind, code, name))])
+    except Exception:   # kode yang sama baru saja ditambahkan orang lain
+        return "Kode ini sudah ada di daftar."
     return None
 
 
 def delete_code(division_id: str, kind: str, code: str) -> None:
-    """Hapus kode dari daftar divisi. Rincian yang sudah memakainya tidak ikut berubah.
-    Nanti: DELETE di Turso."""
-    lst = _code_list(division_id, kind)
-    lst[:] = [c for c in lst if c["code"] != code]
+    """Hapus kode dari daftar divisi. Rincian yang sudah memakainya tidak ikut berubah."""
+    _write([("DELETE FROM codes WHERE division_id = ? AND kind = ? AND code = ?", (division_id, kind, code))])
 
 
 def update_code(division_id: str, kind: str, old_code: str, code: str, name: str) -> str | None:
-    """Ubah kode dan/atau uraian. Rincian yang sudah tersimpan tidak ikut berubah.
-    Nanti: UPDATE di Turso."""
+    """Ubah kode dan/atau uraian. Rincian yang sudah tersimpan tidak ikut berubah."""
     code, name = code.strip(), name.strip()
     if not code or not name:
         return "Kode dan uraian wajib diisi."
-    lst = _code_list(division_id, kind)
-    if code != old_code and any(c["code"] == code for c in lst):
+    if code != old_code and _exists(division_id, kind, code):
         return "Kode ini sudah ada di daftar."
-    for c in lst:
-        if c["code"] == old_code:
-            c["code"], c["name"] = code, name
-            return None
-    return "Kode yang diubah tidak ditemukan."
+    if not _exists(division_id, kind, old_code):
+        return "Kode yang diubah tidak ditemukan."
+    _write([("UPDATE codes SET code = ?, name = ? WHERE division_id = ? AND kind = ? AND code = ?",
+             (code, name, division_id, kind, old_code))])
+    return None
+
+
+# ================================================================== kata sandi yang diganti
+# Kata sandi awal tetap di secrets.toml. Yang diganti lewat aplikasi disimpan di sini
+# (hanya hash, bukan teks asli) dan dipakai menggantikan kata sandi awal.
+@_cached
+def get_password(user: str) -> str | None:
+    rows = _db().query("SELECT hash FROM passwords WHERE username = ?", (user,))
+    return rows[0][0] if rows else None
+
+
+def set_password(user: str, record: str) -> None:
+    _write([("INSERT OR REPLACE INTO passwords (username, hash) VALUES (?, ?)", (user, record))])
+
+
+def clear_password(user: str) -> None:
+    """Hapus kata sandi yang diganti, sehingga kata sandi awal di secrets.toml berlaku lagi."""
+    _write([("DELETE FROM passwords WHERE username = ?", (user,))])
+
+
+@_cached
+def custom_password_users() -> set:
+    return {u for (u,) in _db().query("SELECT username FROM passwords")}

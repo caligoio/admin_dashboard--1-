@@ -131,6 +131,9 @@ def require_login() -> bool:
     if dev:
         st.warning("Mode pengembangan: kata sandi belum diatur di .streamlit/secrets.toml, jadi kata sandi "
                    "tidak diperiksa. Nama pengguna: " + ", ".join([ADMIN_USER, *divisions]) + ".")
+    if ds.backend_name() == "lokal":
+        st.warning("Database Turso belum diatur, jadi data disimpan di file lokal sementara. "
+                   "Data ini bisa hilang saat aplikasi dipasang ulang.")
     with st.form("login"):
         user = st.text_input("Nama pengguna").strip().lower()
         entered = st.text_input("Kata sandi", type="password")
@@ -330,7 +333,7 @@ def group_dialog(division_id: str, period: str, gi: int | None):
 def period_bounds(period: str):
     """Hari pertama dan terakhir bulan rincian."""
     if not ds.period_ok(period):
-        return date.today(), date.today()
+        return ds.now().date(), ds.now().date()
     y, m = map(int, period.split("-"))
     return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
 
@@ -338,7 +341,7 @@ def period_bounds(period: str):
 def default_date(period: str) -> date:
     """Hari ini bila masih dalam bulan rincian; kalau tidak, hari terdekat di bulan itu."""
     lo, hi = period_bounds(period)
-    return min(max(date.today(), lo), hi)
+    return min(max(ds.now().date(), lo), hi)
 
 
 def init_entry_state(period: str, e: dict | None = None, keep_date: date | None = None):
@@ -519,7 +522,7 @@ def edit_body(division_id: str, period: str, r: dict):
 
 # ================================================================== sisi divisi
 def current_period() -> str:
-    now = datetime.now()
+    now = ds.now()
     return f"{now.year}-{now.month:02d}"
 
 
@@ -901,6 +904,14 @@ def go_to(page: str):
 
 def main():
     apply_style()
+    try:
+        ds.init()
+    except Exception as e:
+        st.title("Database tidak bisa dihubungi")
+        st.error("Periksa TURSO_DATABASE_URL dan TURSO_AUTH_TOKEN di secrets.toml, dan pastikan "
+                 "server punya akses internet. Bila masih gagal, hubungi pengelola aplikasi.")
+        st.caption(f"Rincian teknis: {type(e).__name__}: {e}")
+        st.stop()
     if not require_login():
         return
     ss = st.session_state
