@@ -41,8 +41,8 @@ MONTHS_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
              "Agustus", "September", "Oktober", "November", "Desember"]
 MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
 
-# Divisi: id = nama pengguna untuk masuk (huruf kecil), name = nama yang ditampilkan.
-# Untuk menambah divisi, tambahkan di sini lalu buat kata sandinya di secrets.toml.
+# Bidang: id = nama pengguna untuk masuk (huruf kecil), name = nama yang ditampilkan.
+# Untuk menambah bidang, tambahkan di sini lalu buat kata sandinya di secrets.toml.
 _DIVISIONS = [{"id": n.lower(), "name": n}
               for n in ["EGOV", "SANDI", "SEKRETARIAT", "TIK", "PKP", "STATISTIK", "PLIP"]]
 
@@ -210,9 +210,9 @@ _SCHEMA = [
          kind TEXT NOT NULL, code TEXT NOT NULL, uraian TEXT NOT NULL, tanggal TEXT,
          tax INTEGER, tax_amt INTEGER NOT NULL, jumlah INTEGER NOT NULL,
          PRIMARY KEY (division_id, period, group_pos, pos))""",
-    """CREATE TABLE IF NOT EXISTS codes (
-         division_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
-         PRIMARY KEY (division_id, kind, code))""",
+    """CREATE TABLE IF NOT EXISTS shared_codes (
+         kind TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+         PRIMARY KEY (kind, code))""",
     """CREATE TABLE IF NOT EXISTS passwords (username TEXT PRIMARY KEY, hash TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS sessions (
          token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at TEXT NOT NULL)""",
@@ -233,6 +233,16 @@ def _setting(name: str) -> str | None:
         return None
 
 
+def _migrate_codes(db) -> None:
+    """Versi lama menyimpan daftar kode per bidang (tabel "codes" dengan kolom division_id).
+    Gabungkan menjadi satu daftar bersama. Bila kode yang sama ada di beberapa bidang, uraian dari
+    yang pertama dipakai. Tabel lama dibiarkan dengan nama "codes_lama" sebagai cadangan."""
+    if db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'codes'"):
+        db.run([("INSERT OR IGNORE INTO shared_codes (kind, code, name) "
+                 "SELECT kind, code, name FROM codes ORDER BY rowid", ()),
+                ("ALTER TABLE codes RENAME TO codes_lama", ())])
+
+
 def _db():
     """Koneksi database (dibuat sekali; tabel dibuat bila belum ada)."""
     global _conn
@@ -243,6 +253,7 @@ def _db():
                 db = _Turso(url, token or "") if url else _Sqlite(
                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "rincian_lokal.db"))
                 db.run([(sql, ()) for sql in _SCHEMA])
+                _migrate_codes(db)
                 _conn = db
     return _conn
 
@@ -367,51 +378,48 @@ def previous_uraian(division_id: str, limit: int = 300) -> dict:
     return out
 
 
-# ================================================================== daftar kode (terpisah per divisi)
+# ================================================================== daftar kode (dipakai bersama semua bidang)
 @_cached
-def list_codes(division_id: str, kind: str) -> list[dict]:
-    """Daftar kode ("induk" atau "sub") milik satu divisi, urut sesuai waktu ditambahkan."""
-    rows = _db().query("SELECT code, name FROM codes WHERE division_id = ? AND kind = ? ORDER BY rowid",
-                       (division_id, kind))
+def list_codes(kind: str) -> list[dict]:
+    """Daftar kode ("induk" atau "sub"), urut sesuai waktu ditambahkan."""
+    rows = _db().query("SELECT code, name FROM shared_codes WHERE kind = ? ORDER BY rowid", (kind,))
     return [{"code": c, "name": n} for c, n in rows]
 
 
-def _exists(division_id: str, kind: str, code: str) -> bool:
-    return bool(_db().query("SELECT 1 FROM codes WHERE division_id = ? AND kind = ? AND code = ?",
-                            (division_id, kind, code)))
+def _exists(kind: str, code: str) -> bool:
+    return bool(_db().query("SELECT 1 FROM shared_codes WHERE kind = ? AND code = ?", (kind, code)))
 
 
-def add_code(division_id: str, kind: str, code: str, name: str) -> str | None:
-    """Tambah kode ke daftar divisi. Mengembalikan pesan galat, atau None bila berhasil."""
+def add_code(kind: str, code: str, name: str) -> str | None:
+    """Tambah kode ke daftar bersama. Mengembalikan pesan galat, atau None bila berhasil."""
     code, name = code.strip(), name.strip()
     if not code or not name:
         return "Kode dan uraian wajib diisi."
-    if _exists(division_id, kind, code):
+    if _exists(kind, code):
         return "Kode ini sudah ada di daftar."
     try:
-        _write([("INSERT INTO codes (division_id, kind, code, name) VALUES (?, ?, ?, ?)",
-                 (division_id, kind, code, name))])
+        _write([("INSERT INTO shared_codes (kind, code, name) VALUES (?, ?, ?)", (kind, code, name))])
     except Exception:   # kode yang sama baru saja ditambahkan orang lain
         return "Kode ini sudah ada di daftar."
     return None
 
 
-def delete_code(division_id: str, kind: str, code: str) -> None:
-    """Hapus kode dari daftar divisi. Rincian yang sudah memakainya tidak ikut berubah."""
-    _write([("DELETE FROM codes WHERE division_id = ? AND kind = ? AND code = ?", (division_id, kind, code))])
+def delete_code(kind: str, code: str) -> None:
+    """Hapus kode dari daftar bersama. Rincian yang sudah memakainya tidak ikut berubah."""
+    _write([("DELETE FROM shared_codes WHERE kind = ? AND code = ?", (kind, code))])
 
 
-def update_code(division_id: str, kind: str, old_code: str, code: str, name: str) -> str | None:
+def update_code(kind: str, old_code: str, code: str, name: str) -> str | None:
     """Ubah kode dan/atau uraian. Rincian yang sudah tersimpan tidak ikut berubah."""
     code, name = code.strip(), name.strip()
     if not code or not name:
         return "Kode dan uraian wajib diisi."
-    if code != old_code and _exists(division_id, kind, code):
+    if code != old_code and _exists(kind, code):
         return "Kode ini sudah ada di daftar."
-    if not _exists(division_id, kind, old_code):
+    if not _exists(kind, old_code):
         return "Kode yang diubah tidak ditemukan."
-    _write([("UPDATE codes SET code = ?, name = ? WHERE division_id = ? AND kind = ? AND code = ?",
-             (code, name, division_id, kind, old_code))])
+    _write([("UPDATE shared_codes SET code = ?, name = ? WHERE kind = ? AND code = ?",
+             (code, name, kind, old_code))])
     return None
 
 

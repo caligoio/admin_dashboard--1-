@@ -1,5 +1,5 @@
-"""Rincian pengeluaran: tiap divisi punya akun, rincian, dan daftar kode sendiri.
-Admin memantau, mengubah, mengunduh, dan mengelola kode semua divisi.
+"""Rincian pengeluaran: tiap bidang punya akun dan rincian sendiri; daftar kode dipakai bersama semua bidang.
+Admin memantau, mengubah, mengunduh, dan mengelola rincian semua bidang.
 
 Jalankan:  streamlit run app.py
 """
@@ -23,15 +23,15 @@ TAX_NONE = "Tanpa pajak"
 
 
 # ================================================================== tampilan
-# Ukuran huruf dasar (bawaan Streamlit: 16). Divisi lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
+# Ukuran huruf dasar (bawaan Streamlit: 16). Bidang lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
 FONT_SIZE_ADMIN = 15
-FONT_SIZE_DIVISI = 15   # dipakai juga di halaman masuk
+FONT_SIZE_BIDANG = 15   # dipakai juga di halaman masuk
 
 
 def apply_style(role: str | None = None):
     """Huruf dan tombol lebih besar, agar mudah dibaca dan diklik."""
     st.markdown(f"""<style>
-    html {{ font-size: {FONT_SIZE_ADMIN if role == "admin" else FONT_SIZE_DIVISI}px; }}
+    html {{ font-size: {FONT_SIZE_ADMIN if role == "admin" else FONT_SIZE_BIDANG}px; }}
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{
         font-size: 1rem; opacity: 1; }}
     [data-testid="stMainBlockContainer"] {{ padding-left: 2rem; padding-right: 2rem; }}
@@ -51,7 +51,6 @@ def apply_style(role: str | None = None):
     [data-testid="stTable"] thead th, [data-testid="stTable"] thead th * {{
         color: #000 !important; font-weight: 700 !important; }}
     [data-testid="stDialog"] {{ background: rgba(0, 0, 0, .5) !important; }}
-    [class*="st-key-navsub-"] {{ padding-left: 1.4rem; }}
     hr.sekat {{ border: 0; border-top: 3px solid #000; margin: 1.2rem 0; opacity: 1; }}
     [class*="st-key-kode-"] summary p {{ font-size: 1.4rem; font-weight: 700; }}
     [data-testid="stTable"] tbody tr:nth-child(even) {{ background: rgba(64,128,200,.16); }}
@@ -72,7 +71,7 @@ def stripe_rows(prefix: str, count: int):
     st.markdown(f"<style>{css}</style>", unsafe_allow_html=True)
 
 
-# ================================================================== login (satu akun per divisi + admin)
+# ================================================================== login (satu akun per bidang + admin)
 ADMIN_USER = "admin"
 
 
@@ -153,7 +152,7 @@ def cookie_script(token: str | None):
 
 def start_session(user: str):
     ss = st.session_state
-    ss["role"] = "admin" if user == ADMIN_USER else "divisi"
+    ss["role"] = "admin" if user == ADMIN_USER else "bidang"
     if user != ADMIN_USER:
         ss["div_id"] = user
 
@@ -240,8 +239,8 @@ def password_page(user: str):
 
     if user == ADMIN_USER:
         st.divider()
-        st.subheader("Atur ulang kata sandi divisi")
-        st.write("Bila divisi lupa kata sandinya, kembalikan ke kata sandi awal yang tertulis di secrets.toml.")
+        st.subheader("Atur ulang kata sandi bidang")
+        st.write("Bila bidang lupa kata sandinya, kembalikan ke kata sandi awal yang tertulis di secrets.toml.")
         custom = ds.custom_password_users()
         for d in ds.list_divisions():
             c1, c2, c3 = st.columns([1.5, 2, 1.5], vertical_alignment="center")
@@ -288,11 +287,11 @@ def code_options(codes: list, current_code: str | None = None):
     return list(labels), labels
 
 
-def autofill_uraian(division_id: str, kind: str, prefix: str):
+def autofill_uraian(kind: str, prefix: str):
     """Isi uraian dari kode terpilih, kecuali sudah diketik sendiri."""
     ss = st.session_state
     chosen = ss[f"{prefix}_code"]
-    name = next((c["name"] for c in ds.list_codes(division_id, kind) if c["code"] == chosen), "")
+    name = next((c["name"] for c in ds.list_codes(kind) if c["code"] == chosen), "")
     if not ss[f"{prefix}_uraian"].strip() or ss[f"{prefix}_uraian"] == ss[f"{prefix}_auto"]:
         ss[f"{prefix}_uraian"] = name
         ss[f"{prefix}_auto"] = name
@@ -307,21 +306,21 @@ def copy_uraian():
     ss.ed_copy = None     # kosongkan pilihan agar bisa memilih lagi
 
 
-def code_select(title: str, division_id: str, kind: str, prefix: str):
-    codes = ds.list_codes(division_id, kind)
+def code_select(title: str, kind: str, prefix: str):
+    codes = ds.list_codes(kind)
     options, labels = code_options(codes, st.session_state.get(f"{prefix}_cur_code"))
     if not codes:
         st.info("Daftar kode masih kosong. Tambahkan lewat menu Daftar Kode, atau pilih “Lainnya”.")
     st.selectbox(title, options, index=None, key=f"{prefix}_code", format_func=labels.get,
                  placeholder="Ketik kode atau uraian…",
-                 on_change=autofill_uraian, args=(division_id, kind, prefix))
+                 on_change=autofill_uraian, args=(kind, prefix))
     chosen = st.session_state.get(f"{prefix}_code")
     if chosen and chosen != OTHER:
         st.caption(labels[chosen])   # tampilkan utuh, kalau-kalau terpotong di kotak pilihan
 
 
-def group_title(g: dict, division_id: str) -> str:
-    code = "Lainnya (kode dikosongkan)" if g["kind"] == "other" else code_text(g, ds.list_codes(division_id, "induk"))
+def group_title(g: dict) -> str:
+    code = "Lainnya (kode dikosongkan)" if g["kind"] == "other" else code_text(g, ds.list_codes("induk"))
     return f"{code}  -  {g['uraian']}"
 
 
@@ -354,7 +353,7 @@ def init_group_state(g: dict | None = None):
 @st.dialog("Kode induk", width="large")
 def group_dialog(division_id: str, period: str, gi: int | None):
     ss = st.session_state
-    code_select("Kode Induk", division_id, "induk", "gd")
+    code_select("Kode Induk", "induk", "gd")
     st.text_area("Uraian Kode Induk", key="gd_uraian",
                  help="Terisi otomatis setelah memilih kode, dan masih bisa diubah.")
     b1, b2, b3 = st.columns(3)
@@ -428,7 +427,7 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
     lo, hi = min(lo, ss.ed_tanggal), max(hi, ss.ed_tanggal)   # jangan sampai tanggal lama keluar dari batas
     st.columns([1, 2])[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
                                      format="DD/MM/YYYY")
-    code_select("Kode Sub Kegiatan", division_id, "sub", "ed")
+    code_select("Kode Sub Kegiatan", "sub", "ed")
     old = ds.previous_uraian(division_id)
     if old:
         st.selectbox("Salin uraian dari entri sebelumnya (boleh dilewati)", list(old), index=None,
@@ -486,7 +485,7 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
 
 # ================================================================== halaman ubah rincian
 def edit_view(division_id: str, period: str, div_name: str):
-    """Tampilan admin: ubah rincian satu divisi dari dashboard."""
+    """Tampilan admin: ubah rincian satu bidang dari dashboard."""
     ss = st.session_state
     r = ds.get_rincian(division_id, period)
     if r is None:
@@ -505,7 +504,7 @@ def edit_view(division_id: str, period: str, div_name: str):
 
 
 def edit_body(division_id: str, period: str, r: dict):
-    """Isi halaman ubah rincian (kode induk, entri, popup). Dipakai oleh admin dan divisi."""
+    """Isi halaman ubah rincian (kode induk, entri, popup). Dipakai oleh admin dan bidang."""
     ss = st.session_state
 
     top1, top2, top3 = st.columns([1.2, 1.6, 1.2], vertical_alignment="bottom")
@@ -525,7 +524,7 @@ def edit_body(division_id: str, period: str, r: dict):
         n = len(g["entries"])
         if gi > 0:
             group_divider()
-        with st.container(key=f"kode-{gi}").expander(group_title(g, division_id), expanded=True):
+        with st.container(key=f"kode-{gi}").expander(group_title(g), expanded=True):
             st.caption(f"{n} entri, subtotal {ds.rupiah(ds.group_subtotal(g))}")
 
             a = st.columns([1.3, 1, 0.6, 0.6, 1])
@@ -568,7 +567,7 @@ def edit_body(division_id: str, period: str, r: dict):
                 row = st.container(key=f"entry-{gi}-{ei}").columns(widths)
                 row[0].write(str(no))
                 row[1].write(ds.format_date(e.get("tanggal")))
-                row[2].markdown(code_text(e, ds.list_codes(division_id, "sub")))
+                row[2].markdown(code_text(e, ds.list_codes("sub")))
                 row[3].write(e["uraian"])
                 row[4].write(f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–")
                 row[5].write(ds.rupiah(e["jumlah"]))
@@ -588,7 +587,7 @@ def edit_body(division_id: str, period: str, r: dict):
         entry_dialog(division_id, period, pending[1], None)
 
 
-# ================================================================== sisi divisi
+# ================================================================== sisi bidang
 def current_period() -> str:
     now = ds.now()
     return f"{now.year}-{now.month:02d}"
@@ -606,7 +605,7 @@ def open_other_period():
 
 
 def division_page(div_id: str, div_name: str):
-    """Pilih periode lalu isi rincian divisi yang sedang masuk."""
+    """Pilih periode lalu isi rincian bidang yang sedang masuk."""
     ss = st.session_state
     st.title(f"Rincian {div_name}")
 
@@ -651,7 +650,7 @@ def init_code_state(code: str = "", name: str = ""):
 
 
 @st.dialog("Kode", width="medium")
-def code_dialog(division_id: str, kind: str, old_code: str | None):
+def code_dialog(kind: str, old_code: str | None):
     label = "kode induk" if kind == "induk" else "kode sub kegiatan"
     st.text_input("Kode", key="cd_code", placeholder="contoh: 5.1.03.01.001.0001.")
     st.text_input("Uraian", key="cd_name", placeholder="contoh: Belanja Bahan Bangunan")
@@ -665,9 +664,9 @@ def code_dialog(division_id: str, kind: str, old_code: str | None):
     if save:
         ss = st.session_state
         if old_code is None:
-            err = ds.add_code(division_id, kind, ss.cd_code, ss.cd_name)
+            err = ds.add_code(kind, ss.cd_code, ss.cd_name)
         else:
-            err = ds.update_code(division_id, kind, old_code, ss.cd_code, ss.cd_name)
+            err = ds.update_code(kind, old_code, ss.cd_code, ss.cd_name)
         if err:
             st.error(err)
             return
@@ -694,7 +693,7 @@ def parse_bulk_codes(text: str):
 
 
 @st.dialog("Tambah banyak kode", width="large")
-def bulk_code_dialog(division_id: str, kind: str):
+def bulk_code_dialog(kind: str):
     ss = st.session_state
     st.write("Tulis satu kode per baris: **kode, uraian**")
     st.text_area("Daftar kode baru", key="bulk_text", height=300,
@@ -714,7 +713,7 @@ def bulk_code_dialog(division_id: str, kind: str):
             return
         added, skipped = 0, []
         for code, name in pairs:
-            if ds.add_code(division_id, kind, code, name):   # isi sudah lengkap, jadi galat = kode sudah ada
+            if ds.add_code(kind, code, name):   # isi sudah lengkap, jadi galat = kode sudah ada
                 skipped.append(code)
             else:
                 added += 1
@@ -722,38 +721,45 @@ def bulk_code_dialog(division_id: str, kind: str):
         st.rerun()
 
 
-def code_usage(division_id: str, kind: str, code: str) -> int:
-    """Berapa kali kode dipakai divisi ini di bulan berjalan."""
-    r = ds.get_rincian(division_id, current_period())
-    if r is None:
-        return 0
-    items = r["groups"] if kind == "induk" else [e for g in r["groups"] for e in g["entries"]]
-    return sum(1 for x in items if x["kind"] == "code" and x["code"] == code)
+def code_usage(kind: str, code: str):
+    """Pemakaian kode di bulan berjalan oleh semua bidang: (berapa kali dipakai, nama bidang yang memakai)."""
+    names = {d["id"]: d["name"] for d in ds.list_divisions()}
+    total, users = 0, set()
+    for r in ds.list_rincian():
+        if r["period"] != current_period():
+            continue
+        items = r["groups"] if kind == "induk" else [e for g in r["groups"] for e in g["entries"]]
+        n = sum(1 for x in items if x["kind"] == "code" and x["code"] == code)
+        if n:
+            total += n
+            users.add(names.get(r["division_id"], r["division_id"]))
+    return total, sorted(users)
 
 
 @st.dialog("Hapus kode?")
-def delete_code_dialog(division_id: str, kind: str, code: str, name: str):
+def delete_code_dialog(kind: str, code: str, name: str):
     st.write(f"**{code}**  \n{name}")
-    total = code_usage(division_id, kind, code)
+    total, users = code_usage(kind, code)
     month = ds.period_label(current_period())
     if total:
-        st.warning(f"**Kode ini dipakai {total} kali di bulan {month}.**")
+        st.warning(f"**Kode ini dipakai {total} kali di bulan {month}**, oleh bidang: " + ", ".join(users) + ".")
     else:
         st.info(f"Kode ini belum dipakai di bulan {month}.")
-    st.write("Rincian yang sudah memakai kode ini tetap tersimpan, dengan tanda (dihapus).")
+    st.write("Daftar kode dipakai bersama semua bidang, jadi kode ini akan hilang dari pilihan semua bidang. "
+             "Rincian yang sudah memakainya tetap tersimpan, dengan tanda (dihapus).")
     b1, b2 = st.columns(2)
     if b1.button("Ya, hapus", type="primary", width="stretch"):
-        ds.delete_code(division_id, kind, code)
+        ds.delete_code(kind, code)
         st.toast("Kode dihapus.")
         st.rerun()
     if b2.button("Batal", width="stretch"):
         st.rerun()
 
 
-def code_list(division_id: str, kind: str, title: str):
+def code_list(kind: str, title: str):
     ss = st.session_state
-    items = ds.list_codes(division_id, kind)
-    uid = f"{division_id}-{kind}"   # agar widget tiap divisi terpisah
+    items = ds.list_codes(kind)
+    uid = kind
     st.subheader(title)
 
     s1, s2, s3 = st.columns([3, 1.2, 1.6])
@@ -761,10 +767,10 @@ def code_list(division_id: str, kind: str, title: str):
                       label_visibility="collapsed")
     if s2.button("+ Tambah", key=f"add-code-{uid}", type="primary", width="stretch"):
         init_code_state()
-        code_dialog(division_id, kind, None)
+        code_dialog(kind, None)
     if s3.button("+ Tambah banyak", key=f"bulk-code-{uid}", width="stretch"):
         ss["bulk_text"] = ""
-        bulk_code_dialog(division_id, kind)
+        bulk_code_dialog(kind)
 
     result = ss.pop(f"bulk-result-{uid}", None)
     if result:
@@ -805,9 +811,9 @@ def code_list(division_id: str, kind: str, title: str):
             r[1].write(c["name"])
             if r[2].button("Ubah", key=f"cedit-{uid}-{c['code']}", width="stretch"):
                 init_code_state(c["code"], c["name"])
-                code_dialog(division_id, kind, c["code"])
+                code_dialog(kind, c["code"])
             if r[3].button("Hapus", key=f"cdel-{uid}-{c['code']}", width="stretch"):
-                delete_code_dialog(division_id, kind, c["code"], c["name"])
+                delete_code_dialog(kind, c["code"], c["name"])
 
     st.caption(f"Menampilkan {len(visible)} dari {len(rows)}"
                + (f" yang cocok (total {len(items)})" if ql else ""))
@@ -817,20 +823,15 @@ def code_list(division_id: str, kind: str, title: str):
             st.rerun()
 
 
-def codes_of(division_id: str):
-    """Daftar kode induk dan sub kegiatan milik satu divisi."""
+def codes_page():
+    st.title("Daftar Kode")
+    st.caption("Daftar ini dipakai bersama oleh semua bidang. Kode yang ditambahkan, diubah, atau dihapus "
+               "berlaku untuk semua bidang.")
     left, right = st.tabs(["Kode Induk", "Kode Sub Kegiatan"])
     with left:
-        code_list(division_id, "induk", "Kode Induk")
+        code_list("induk", "Kode Induk")
     with right:
-        code_list(division_id, "sub", "Kode Sub Kegiatan")
-
-
-def codes_page(division_id: str, div_name: str):
-    st.title(f"Daftar Kode: {div_name}")
-    st.caption("Kode induk dan kode sub kegiatan yang muncul di dropdown. "
-               "Kode baru langsung bisa dipilih di rincian.")
-    codes_of(division_id)
+        code_list("sub", "Kode Sub Kegiatan")
 
 
 # ================================================================== halaman dashboard
@@ -840,7 +841,7 @@ def show_details(r: dict):
     for gi, g in enumerate(r["groups"]):
         if gi > 0:
             group_divider()
-        code = code_text(g, ds.list_codes(r["division_id"], "induk"))
+        code = code_text(g, ds.list_codes("induk"))
         st.subheader(f"{code}  {' '.join(g['uraian'].split())}", anchor=False)
         st.write(f"Subtotal: {ds.rupiah(ds.group_subtotal(g))}")
         rows = []
@@ -849,7 +850,7 @@ def show_details(r: dict):
             rows.append({
                 "No.": no,
                 "Tanggal": ds.format_date(e.get("tanggal")),
-                "Kode Sub Kegiatan": code_text(e, ds.list_codes(r["division_id"], "sub")),
+                "Kode Sub Kegiatan": code_text(e, ds.list_codes("sub")),
                 "Uraian Pengeluaran": e["uraian"],
                 "Pajak": f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–",
                 "Jumlah": ds.rupiah(e["jumlah"]),
@@ -866,31 +867,31 @@ def dashboard(divisions, div_name):
     periods = sorted({r["period"] for r in all_rincian}, reverse=True)
 
     st.title("Dashboard Rincian Pengeluaran")
-    st.caption("Pantau isian tiap divisi, ubah isinya, dan unduh file Excel-nya. Periode lama tetap tersimpan.")
+    st.caption("Pantau isian tiap bidang, ubah isinya, dan unduh file Excel-nya. Periode lama tetap tersimpan.")
 
     # ---- filter
     f1, f2, _ = st.columns([1.2, 1.2, 2])
     period_opts = ["Semua periode"] + periods
     period = f1.selectbox("Periode", period_opts, index=1 if periods else 0,
                           format_func=lambda p: p if p == "Semua periode" else ds.period_label(p))
-    div_opts = ["Semua divisi"] + [d["id"] for d in divisions]
-    div_sel = f2.selectbox("Divisi", div_opts,
-                           format_func=lambda i: i if i == "Semua divisi" else div_name[i])
+    div_opts = ["Semua bidang"] + [d["id"] for d in divisions]
+    div_sel = f2.selectbox("Bidang", div_opts,
+                           format_func=lambda i: i if i == "Semua bidang" else div_name[i])
 
     # ---- baris yang ditampilkan
     shown = [r for r in all_rincian
              if (period == "Semua periode" or r["period"] == period)
-             and (div_sel == "Semua divisi" or r["division_id"] == div_sel)]
+             and (div_sel == "Semua bidang" or r["division_id"] == div_sel)]
     missing = []
     if period != "Semua periode":
         have = {r["division_id"] for r in all_rincian if r["period"] == period}
         missing = [d for d in divisions if d["id"] not in have
-                   and (div_sel == "Semua divisi" or d["id"] == div_sel)]
+                   and (div_sel == "Semua bidang" or d["id"] == div_sel)]
 
     # ---- ringkasan
     m1, m2, m3, m4 = st.columns(4)
     if period != "Semua periode":
-        m1.metric("Divisi sudah mengisi", f"{len(shown)} dari {len(shown) + len(missing)}")
+        m1.metric("Bidang sudah mengisi", f"{len(shown)} dari {len(shown) + len(missing)}")
         m2.metric("Belum ada rincian", len(missing))
     else:
         m1.metric("Jumlah file rincian", len(shown))
@@ -901,11 +902,11 @@ def dashboard(divisions, div_name):
     # ---- unduh semua
     st.divider()
     h1, h2 = st.columns([3, 1.4])
-    h1.subheader("Rincian per divisi")
+    h1.subheader("Rincian per bidang")
     if shown:
         all_periods = period == "Semua periode"
         order = {d["id"]: i for i, d in enumerate(divisions)}
-        # urut per divisi; bila semua periode, bulan terbaru lebih dulu (shown sudah begitu)
+        # urut per bidang; bila semua periode, bulan terbaru lebih dulu (shown sudah begitu)
         sheets = [(div_name.get(r["division_id"], r["division_id"]),
                    f"{ds.MONTHS_SHORT[int(r['period'][5:]) - 1]} {r['period'][:4]}"
                    if all_periods and ds.period_ok(r["period"]) else "", r)
@@ -917,7 +918,7 @@ def dashboard(divisions, div_name):
     # ---- tabel
     widths = [1.8, 1.4, 0.7, 1.7, 1.6, 1.1, 1.3]
     head = st.columns(widths)
-    for c, t in zip(head, ["Divisi", "Periode", "Entri", "Total Jumlah", "Terakhir diperbarui", "", ""]):
+    for c, t in zip(head, ["Bidang", "Periode", "Entri", "Total Jumlah", "Terakhir diperbarui", "", ""]):
         if t:
             c.markdown(f"**{t}**")
 
@@ -950,7 +951,7 @@ def dashboard(divisions, div_name):
         cols[3].write("–")
         cols[4].caption("Belum ada rincian untuk periode ini")
         if cols[5].button("Buat", key=f"new-{d['id']}", width="stretch",
-                          help="Buat rincian kosong untuk divisi ini, lalu isi sendiri"):
+                          help="Buat rincian kosong untuk bidang ini, lalu isi sendiri"):
             ds.create_rincian(d["id"], period)
             ss["edit_target"] = (d["id"], period)
             st.rerun()
@@ -958,11 +959,7 @@ def dashboard(divisions, div_name):
 
 
 PW_PAGE = "Ganti Kata Sandi"
-PAGES = {"admin": ["Rincian Divisi", "Daftar Kode", PW_PAGE], "divisi": ["Rincian", "Daftar Kode", PW_PAGE]}
-
-
-def pick_codes(division_id: str):
-    st.session_state["code_div"] = division_id
+PAGES = {"admin": ["Rincian Bidang", "Daftar Kode", PW_PAGE], "bidang": ["Rincian", "Daftar Kode", PW_PAGE]}
 
 
 def go_to(page: str):
@@ -990,27 +987,17 @@ def main():
 
     role = ss["role"]
     mine = ss.get("div_id")
-    if role == "divisi" and mine not in div_name:
+    if role == "bidang" and mine not in div_name:
         logout()
         st.rerun()
 
-    st.sidebar.write(f"Masuk sebagai: **{div_name[mine] if role == 'divisi' else 'Admin'}**")
+    st.sidebar.write(f"Masuk sebagai: **{div_name[mine] if role == 'bidang' else 'Admin'}**")
     _, dev = password_setup()
     pages = [p for p in PAGES[role] if not (dev and p == PW_PAGE)]   # mode pengembangan: tak ada kata sandi
     page = ss.get("page", pages[0])
     for name in pages:
-        nested = role == "admin" and name == "Daftar Kode"   # punya sub-menu per divisi
-        icon = None
-        if nested:
-            icon = ":material/expand_more:" if page == name else ":material/chevron_right:"
         st.sidebar.button(name, key=f"nav-{name}", on_click=go_to, args=(name,), width="stretch",
-                          type="primary" if name == page else "secondary", icon=icon)
-        if nested and page == name:
-            chosen = ss.get("code_div") if ss.get("code_div") in div_name else divisions[0]["id"]
-            for d in divisions:
-                st.sidebar.container(key=f"navsub-{d['id']}").button(
-                    d["name"], key=f"codes-of-{d['id']}", on_click=pick_codes, args=(d["id"],),
-                    width="stretch", type="primary" if d["id"] == chosen else "tertiary")
+                          type="primary" if name == page else "secondary")
     st.sidebar.divider()
     st.sidebar.button("Keluar", on_click=logout, width="stretch")
 
@@ -1018,10 +1005,9 @@ def main():
         password_page(ADMIN_USER if role == "admin" else mine)
         return
     if page == "Daftar Kode":
-        division_id = mine if role == "divisi" else chosen
-        codes_page(division_id, div_name[division_id])
+        codes_page()
         return
-    if role == "divisi":
+    if role == "bidang":
         division_page(mine, div_name[mine])
         return
 
