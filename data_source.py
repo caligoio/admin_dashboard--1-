@@ -345,6 +345,24 @@ def create_rincian(division_id: str, period: str) -> dict:
     return get_rincian(division_id, period)
 
 
+@_cached
+def previous_uraian(division_id: str, limit: int = 300) -> dict:
+    """Uraian yang pernah dipakai satu divisi (semua periode), tanpa kembar, terbaru lebih dulu.
+    Hasil: {uraian: tanggal terakhir dipakai}. Hanya membaca entri divisi itu."""
+    rows = _db().query(
+        "SELECT TRIM(uraian), MAX(COALESCE(tanggal, period || '-00')) AS t FROM entries "
+        "WHERE division_id = ? AND TRIM(uraian) <> '' GROUP BY TRIM(uraian) ORDER BY t DESC LIMIT ?",
+        (division_id, limit * 2))
+    out, seen = {}, set()
+    for text, tgl in rows:
+        if text.casefold() not in seen:   # "Rapat" dan "rapat" dianggap sama
+            seen.add(text.casefold())
+            out[text] = tgl
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ================================================================== daftar kode (terpisah per divisi)
 @_cached
 def list_codes(division_id: str, kind: str) -> list[dict]:

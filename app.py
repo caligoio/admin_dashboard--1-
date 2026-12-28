@@ -248,28 +248,6 @@ def autofill_uraian(division_id: str, kind: str, prefix: str):
         ss[f"{prefix}_auto"] = name
 
 
-def previous_uraian(division_id: str, limit: int = 300) -> dict:
-    """Uraian yang pernah dipakai divisi ini (semua periode), tanpa kembar, terbaru lebih dulu.
-    Hasil: {uraian: tanggal terakhir dipakai}."""
-    found = []
-    for r in ds.list_rincian():
-        if r["division_id"] != division_id:
-            continue
-        for g in r["groups"]:
-            for e in g["entries"]:
-                if e["uraian"].strip():
-                    found.append((e.get("tanggal") or f"{r['period']}-00", e["uraian"].strip()))
-    found.sort(reverse=True)
-    out, seen = {}, set()
-    for tgl, text in found:
-        if text.casefold() not in seen:
-            seen.add(text.casefold())
-            out[text] = tgl
-        if len(out) >= limit:
-            break
-    return out
-
-
 def copy_uraian():
     """Isi kolom uraian dengan uraian lama yang dipilih (masih bisa diubah)."""
     ss = st.session_state
@@ -401,7 +379,7 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
     st.columns([1, 2])[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
                                      format="DD/MM/YYYY")
     code_select("Kode Sub Kegiatan", division_id, "sub", "ed")
-    old = previous_uraian(division_id)
+    old = ds.previous_uraian(division_id)
     if old:
         st.selectbox("Salin uraian dari entri sebelumnya (boleh dilewati)", list(old), index=None,
                      key="ed_copy", on_change=copy_uraian, placeholder="Ketik beberapa kata untuk mencari…",
