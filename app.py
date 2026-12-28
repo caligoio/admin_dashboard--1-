@@ -122,10 +122,50 @@ def password_ok(user: str, entered: str, passwords: dict) -> bool:
     return bool(expected) and hmac.compare_digest(entered.encode(), str(expected).encode())
 
 
+SESSION_COOKIE = "rincian_sesi"
+SESSION_DAYS = 7
+
+
+def cookie_script(token: str | None):
+    """Simpan (atau hapus, bila token None) cookie sesi di browser. Streamlit hanya bisa membaca cookie,
+    jadi ditulis lewat sedikit JavaScript."""
+    js = f"""<script>
+    (function () {{   // dibungkus fungsi: skrip ini bisa berjalan berkali-kali di halaman yang sama
+      var w = window.parent || window;
+      var secure = w.location.protocol === 'https:' ? '; Secure' : '';
+      w.document.cookie = "{SESSION_COOKIE}={token or ''}; Max-Age={SESSION_DAYS * 86400 if token else 0}; Path=/; SameSite=Lax" + secure;
+    }})();
+    </script>"""
+    # Kunci acak: setiap pemanggilan menjadi elemen baru, sehingga skripnya pasti dijalankan lagi
+    # (kalau elemen lama dipakai ulang, Streamlit tidak menjalankan skrip yang baru).
+    try:
+        with st.container(key=f"cookie-{os.urandom(4).hex()}"):
+            st.html(js, unsafe_allow_javascript=True)
+    except TypeError:   # Streamlit versi lama
+        import streamlit.components.v1 as components
+        components.html(js, height=0)
+
+
+def start_session(user: str):
+    ss = st.session_state
+    ss["role"] = "admin" if user == ADMIN_USER else "divisi"
+    if user != ADMIN_USER:
+        ss["div_id"] = user
+
+
 def require_login() -> bool:
     ss = st.session_state
     if ss.get("role"):
         return True
+    # Sudah pernah masuk dan cookie-nya masih berlaku? Masuk otomatis.
+    token = st.context.cookies.get(SESSION_COOKIE)
+    user = ds.get_session_user(token) if isinstance(token, str) and token else None
+    if user and (user == ADMIN_USER or user in {d["id"] for d in ds.list_divisions()}):
+        start_session(user)
+        ss["session_token"] = token
+        return True
+    if ss.pop("clear_cookie", False):
+        cookie_script(None)
     divisions = {d["id"]: d["name"] for d in ds.list_divisions()}
     passwords, dev = password_setup()
 
@@ -143,9 +183,8 @@ def require_login() -> bool:
     if ok:
         known = user == ADMIN_USER or user in divisions
         if known and (dev or password_ok(user, entered, passwords)):
-            ss["role"] = "admin" if user == ADMIN_USER else "divisi"
-            if user != ADMIN_USER:
-                ss["div_id"] = user
+            start_session(user)
+            ss["session_token"] = ss["set_cookie"] = ds.create_session(user, SESSION_DAYS)
             st.rerun()
         else:
             st.error("Nama pengguna atau kata sandi salah.")
@@ -158,6 +197,7 @@ def reset_password_dialog(user: str, name: str):
     b1, b2 = st.columns(2)
     if b1.button("Ya, atur ulang", type="primary", width="stretch"):
         ds.clear_password(user)
+        ds.delete_user_sessions(user)   # keluarkan dari semua perangkat
         st.toast("Kata sandi dikembalikan ke kata sandi awal.")
         st.rerun()
     if b2.button("Batal", width="stretch"):
@@ -188,6 +228,7 @@ def password_page(user: str):
             st.error("Kata sandi baru harus berbeda dari yang lama.")
         else:
             ds.set_password(user, hash_password(new))
+            ds.delete_user_sessions(user, keep_token=ss.get("session_token"))   # perangkat lain harus masuk lagi
             ss["pw_n"] = n + 1
             ss["pw_done"] = True
             st.rerun()
@@ -209,7 +250,11 @@ def password_page(user: str):
 
 
 def logout():
-    st.session_state.clear()   # jangan sisakan apa pun untuk akun berikutnya
+    ss = st.session_state
+    if ss.get("session_token"):
+        ds.delete_session(ss["session_token"])
+    ss.clear()   # jangan sisakan apa pun untuk akun berikutnya
+    ss["clear_cookie"] = True
 
 
 # ================================================================== cache file Excel
@@ -933,6 +978,8 @@ def main():
     if not require_login():
         return
     ss = st.session_state
+    if ss.get("set_cookie"):
+        cookie_script(ss.pop("set_cookie"))
     divisions = ds.list_divisions()
     div_name = {d["id"]: d["name"] for d in divisions}
 

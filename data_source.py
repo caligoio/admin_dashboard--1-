@@ -24,9 +24,11 @@ Bentuk data yang dipakai app.py dan excel_export.py:
   }
 """
 import copy
+import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -212,6 +214,8 @@ _SCHEMA = [
          division_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
          PRIMARY KEY (division_id, kind, code))""",
     """CREATE TABLE IF NOT EXISTS passwords (username TEXT PRIMARY KEY, hash TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS sessions (
+         token_hash TEXT PRIMARY KEY, username TEXT NOT NULL, expires_at TEXT NOT NULL)""",
 ]
 
 _lock = threading.Lock()
@@ -409,6 +413,42 @@ def update_code(division_id: str, kind: str, old_code: str, code: str, name: str
     _write([("UPDATE codes SET code = ?, name = ? WHERE division_id = ? AND kind = ? AND code = ?",
              (code, name, division_id, kind, old_code))])
     return None
+
+
+# ================================================================== sesi masuk ("tetap masuk")
+# Browser menyimpan token acak di cookie; di database hanya disimpan hash-nya.
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_session(user: str, days: int = 7) -> str:
+    """Buat sesi baru untuk satu pengguna dan kembalikan token-nya (untuk cookie)."""
+    token = secrets.token_urlsafe(32)
+    t = now()
+    _db().run([("DELETE FROM sessions WHERE expires_at < ?", (t.isoformat(timespec="seconds"),)),
+               ("INSERT INTO sessions (token_hash, username, expires_at) VALUES (?, ?, ?)",
+                (_token_hash(token), user, (t + timedelta(days=days)).isoformat(timespec="seconds")))])
+    return token
+
+
+def get_session_user(token: str) -> str | None:
+    """Nama pengguna pemilik token, atau None bila token tidak dikenal atau sudah kedaluwarsa."""
+    if not token:
+        return None
+    rows = _db().query("SELECT username, expires_at FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+    if rows and datetime.fromisoformat(rows[0][1]) > now():
+        return rows[0][0]
+    return None
+
+
+def delete_session(token: str) -> None:
+    _db().run([("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))])
+
+
+def delete_user_sessions(user: str, keep_token: str | None = None) -> None:
+    """Keluarkan pengguna dari semua perangkat (kecuali sesi keep_token)."""
+    keep = _token_hash(keep_token) if keep_token else ""
+    _db().run([("DELETE FROM sessions WHERE username = ? AND token_hash <> ?", (user, keep))])
 
 
 # ================================================================== kata sandi yang diganti
