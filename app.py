@@ -24,8 +24,8 @@ TAX_NONE = "Tanpa pajak"
 
 # ================================================================== tampilan
 # Ukuran huruf dasar (bawaan Streamlit: 16). Divisi lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
-FONT_SIZE_ADMIN = 17
-FONT_SIZE_DIVISI = 19   # dipakai juga di halaman masuk
+FONT_SIZE_ADMIN = 15
+FONT_SIZE_DIVISI = 15   # dipakai juga di halaman masuk
 
 
 def apply_style(role: str | None = None):
