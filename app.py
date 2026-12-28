@@ -23,13 +23,15 @@ TAX_NONE = "Tanpa pajak"
 
 
 # ================================================================== tampilan
-FONT_SIZE_PX = 20   # ukuran huruf dasar (bawaan Streamlit 16); ubah di sini bila perlu
+# Ukuran huruf dasar (bawaan Streamlit: 16). Divisi lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
+FONT_SIZE_ADMIN = 17
+FONT_SIZE_DIVISI = 19   # dipakai juga di halaman masuk
 
 
-def apply_style():
+def apply_style(role: str | None = None):
     """Huruf dan tombol lebih besar, agar mudah dibaca dan diklik."""
     st.markdown(f"""<style>
-    html {{ font-size: {FONT_SIZE_PX}px; }}
+    html {{ font-size: {FONT_SIZE_ADMIN if role == "admin" else FONT_SIZE_DIVISI}px; }}
     [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{
         font-size: 1rem; opacity: 1; }}
     [data-testid="stMainBlockContainer"] {{ padding-left: 2rem; padding-right: 2rem; }}
@@ -903,7 +905,7 @@ def go_to(page: str):
 
 
 def main():
-    apply_style()
+    apply_style(st.session_state.get("role"))
     try:
         ds.init()
     except Exception as e:
