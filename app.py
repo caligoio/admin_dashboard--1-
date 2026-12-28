@@ -24,8 +24,8 @@ TAX_NONE = "Tanpa pajak"
 
 # ================================================================== tampilan
 # Ukuran huruf dasar (bawaan Streamlit: 16). Divisi lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
-FONT_SIZE_ADMIN = 15
-FONT_SIZE_DIVISI = 15   # dipakai juga di halaman masuk
+FONT_SIZE_ADMIN = 17
+FONT_SIZE_DIVISI = 19   # dipakai juga di halaman masuk
 
 
 def apply_style(role: str | None = None):
@@ -248,6 +248,37 @@ def autofill_uraian(division_id: str, kind: str, prefix: str):
         ss[f"{prefix}_auto"] = name
 
 
+def previous_uraian(division_id: str, limit: int = 300) -> dict:
+    """Uraian yang pernah dipakai divisi ini (semua periode), tanpa kembar, terbaru lebih dulu.
+    Hasil: {uraian: tanggal terakhir dipakai}."""
+    found = []
+    for r in ds.list_rincian():
+        if r["division_id"] != division_id:
+            continue
+        for g in r["groups"]:
+            for e in g["entries"]:
+                if e["uraian"].strip():
+                    found.append((e.get("tanggal") or f"{r['period']}-00", e["uraian"].strip()))
+    found.sort(reverse=True)
+    out, seen = {}, set()
+    for tgl, text in found:
+        if text.casefold() not in seen:
+            seen.add(text.casefold())
+            out[text] = tgl
+        if len(out) >= limit:
+            break
+    return out
+
+
+def copy_uraian():
+    """Isi kolom uraian dengan uraian lama yang dipilih (masih bisa diubah)."""
+    ss = st.session_state
+    if ss.get("ed_copy"):
+        ss.ed_uraian = ss.ed_copy
+        ss.ed_auto = ""   # jangan ditimpa lagi saat kode diganti
+    ss.ed_copy = None     # kosongkan pilihan agar bisa memilih lagi
+
+
 def code_select(title: str, division_id: str, kind: str, prefix: str):
     codes = ds.list_codes(division_id, kind)
     options, labels = code_options(codes, st.session_state.get(f"{prefix}_cur_code"))
@@ -355,6 +386,7 @@ def init_entry_state(period: str, e: dict | None = None, keep_date: date | None 
     ss.ed_code = None if e is None else (OTHER if e["kind"] == "other" else e["code"])
     ss.ed_uraian = e["uraian"] if e else ""
     ss.ed_auto = ""
+    ss.ed_copy = None
     ss.ed_tax = TAXES[e["tax"]] if e and e["tax"] is not None else TAX_NONE
     ss.ed_taxamt = int(e["tax_amt"]) if e else 0
     ss.ed_jumlah = int(e["jumlah"]) if e else 0
@@ -369,6 +401,12 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
     st.columns([1, 2])[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
                                      format="DD/MM/YYYY")
     code_select("Kode Sub Kegiatan", division_id, "sub", "ed")
+    old = previous_uraian(division_id)
+    if old:
+        st.selectbox("Salin uraian dari entri sebelumnya (boleh dilewati)", list(old), index=None,
+                     key="ed_copy", on_change=copy_uraian, placeholder="Ketik beberapa kata untuk mencari…",
+                     format_func=lambda t: f"{t}   ({ds.format_date(old[t])})",
+                     help="Pilih uraian lama, lalu ubah bagian yang berbeda di kolom di bawah.")
     st.text_area("Uraian Pengeluaran", key="ed_uraian",
                  help="Terisi otomatis setelah memilih kode, dan masih bisa diubah.")
     c1, c2, c3 = st.columns(3)
