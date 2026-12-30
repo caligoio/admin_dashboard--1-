@@ -391,7 +391,6 @@ def group_dialog(division_id: str, period: str, gi: int | None):
         ds.save_rincian(r)
         st.toast("Kode induk tersimpan.")
         if save_more:
-            init_entry_state(period, None)
             ss["reopen"] = ("entry", new_gi)
         st.rerun()
 
@@ -485,7 +484,8 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
         ds.save_rincian(r)
         st.toast("Entri tersimpan.")
         if save_more:
-            init_entry_state(period, None, keep_date=ss.ed_tanggal)   # tanggal terakhir dipakai lagi
+            # Formulir tidak boleh dikosongkan di sini (kolomnya sedang tampil); dikosongkan saat popup dibuka lagi.
+            ss["reopen_date"] = ss.ed_tanggal   # tanggal terakhir dipakai lagi
             ss["reopen"] = ("entry", gi)
         st.rerun()
 
@@ -590,7 +590,9 @@ def edit_body(division_id: str, period: str, r: dict):
 
     # Buka kembali popup entri setelah "Simpan & tambah lagi" / "Simpan & tambah entri"
     pending = ss.pop("reopen", None)
+    keep_date = ss.pop("reopen_date", None)
     if pending and pending[0] == "entry" and pending[1] < len(r["groups"]):
+        init_entry_state(period, None, keep_date=keep_date)   # formulir baru yang kosong
         entry_dialog(division_id, period, pending[1], None)
 
 
