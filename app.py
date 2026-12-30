@@ -31,8 +31,8 @@ TAX_NONE = "Tanpa pajak"
 
 # ================================================================== tampilan
 # Ukuran huruf dasar (bawaan Streamlit: 16). Bidang lebih besar karena pemakainya mungkin kurang nyaman dengan teknologi.
-FONT_SIZE_ADMIN = 15
-FONT_SIZE_BIDANG = 15   # dipakai juga di halaman masuk
+FONT_SIZE_ADMIN = 17
+FONT_SIZE_BIDANG = 19   # dipakai juga di halaman masuk
 
 
 def apply_style(role: str | None = None):
@@ -724,7 +724,7 @@ def bulk_code_dialog(kind: str):
                 skipped.append(code)
             else:
                 added += 1
-        ss[f"bulk-result-{division_id}-{kind}"] = (added, skipped)
+        ss[f"bulk-result-{kind}"] = (added, skipped)
         st.rerun()
 
 
