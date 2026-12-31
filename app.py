@@ -7,6 +7,7 @@ import calendar
 import hashlib
 import hmac
 import os
+import re
 from datetime import date, datetime
 
 import streamlit as st
@@ -15,7 +16,7 @@ import data_source as ds
 
 # Streamlit Cloud kadang masih menyimpan data_source.py versi lama di memori setelah file diperbarui,
 # sehingga app.py baru memanggil fungsi lama dan error. Bila versinya tidak cocok, muat ulang dari file.
-DATA_VERSION_NEEDED = 1
+DATA_VERSION_NEEDED = 2
 if getattr(ds, "DATA_VERSION", 0) < DATA_VERSION_NEEDED:
     import importlib
     ds = importlib.reload(ds)
@@ -26,7 +27,6 @@ st.set_page_config(page_title="Dashboard Admin Rincian", page_icon="📊", layou
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 OTHER_LABEL = "Lainnya (kode belum ada di daftar)"
 OTHER = "__lainnya__"      # nilai dropdown untuk "Lainnya"
-TAX_NONE = "Tanpa pajak"
 
 
 # ================================================================== tampilan
@@ -58,6 +58,36 @@ def apply_style(role: str | None = None):
     [data-testid="stTable"] thead th, [data-testid="stTable"] thead th * {{
         color: #000 !important; font-weight: 700 !important; }}
     [data-testid="stDialog"] {{ background: rgba(0, 0, 0, .5) !important; }}
+    /* ---- formulir entri bergaya lembar Excel ---- */
+    div[role="dialog"]:has(.st-key-xlsheet) {{ width: min(96vw, 1500px) !important; max-width: none !important; }}
+    .st-key-xlsheet {{ background: #fff; border-left: 1px solid #000; border-top: 1px solid #000; margin-bottom: .5rem; }}
+    .st-key-xlsheet, .st-key-xlsheet [data-testid="stVerticalBlock"], .st-key-xlsheet [data-testid="stHorizontalBlock"] {{ gap: 0 !important; }}
+    .st-key-xlsheet [data-testid="stMarkdownContainer"] {{ margin-bottom: 0 !important; }}   /* Streamlit memberi margin negatif */
+    .st-key-xlsheet [data-testid="stMarkdownContainer"] p {{ margin: 0; }}
+    .st-key-xlsheet [data-testid="InputInstructions"] {{ display: none; }}   /* "Press Ctrl+Enter to apply" menggeser baris */
+    .xlh {{ border-right: 1px solid #000; border-bottom: 1px solid #000; padding: .45rem .25rem; text-align: center;
+            font-weight: 700; color: #000; background: #fff; font-family: "Bookman Old Style", Bookman, "URW Bookman", Georgia, serif; }}
+    /* kotak isian: versi Streamlit baru memakai data-testid, versi lama memakai data-baseweb */
+    .st-key-xlsheet [data-testid="stTextInputRootElement"], .st-key-xlsheet [data-testid="stTextAreaRootElement"],
+    .st-key-xlsheet [data-testid="stDateInputField"], .st-key-xlsheet [data-testid="stSelectbox"] .react-aria-ComboBox > div,
+    .st-key-xlsheet [data-baseweb="input"], .st-key-xlsheet [data-baseweb="textarea"], .st-key-xlsheet [data-baseweb="select"] > div {{
+        border: 0 !important; border-right: 1px solid #000 !important; border-bottom: 1px solid #000 !important;
+        border-radius: 0 !important; background: #fff !important; box-shadow: none !important; }}
+    .st-key-xlrow1 [data-testid="stTextInputRootElement"], .st-key-xlrow1 [data-testid="stTextAreaRootElement"],
+    .st-key-xlrow1 [data-testid="stDateInputField"], .st-key-xlrow1 [data-testid="stSelectbox"] .react-aria-ComboBox > div,
+    .st-key-xlrow1 [data-baseweb="input"], .st-key-xlrow1 [data-baseweb="textarea"], .st-key-xlrow1 [data-baseweb="select"] > div {{
+        min-height: 76px; }}
+    .st-key-xlrow2 [data-testid="stTextInputRootElement"], .st-key-xlrow2 [data-baseweb="input"] {{ min-height: 3.2rem; }}
+    .st-key-xlsheet input, .st-key-xlsheet textarea, .st-key-xlsheet [data-baseweb="select"] * {{
+        font-family: "Bookman Old Style", Bookman, "URW Bookman", Georgia, serif; font-weight: 700; color: #000 !important;
+        font-size: 1.05rem !important; background: transparent !important; }}
+    .st-key-xlsheet [data-testid="stTextInputRootElement"]:focus-within, .st-key-xlsheet [data-testid="stTextAreaRootElement"]:focus-within,
+    .st-key-xlsheet [data-testid="stDateInputField"]:focus-within, .st-key-xlsheet [data-testid="stSelectbox"] .react-aria-ComboBox > div:focus-within,
+    .st-key-xlsheet [data-baseweb="input"]:focus-within, .st-key-xlsheet [data-baseweb="textarea"]:focus-within,
+    .st-key-xlsheet [data-baseweb="select"] > div:focus-within {{ outline: 3px solid #1a73e8; outline-offset: -3px; }}
+    .st-key-xlsheet [data-testid="stDateInputField"], .st-key-xlsheet [data-testid="stDateInputField"] * {{
+        font-family: "Bookman Old Style", Bookman, "URW Bookman", Georgia, serif; font-weight: 700; color: #000; }}
+    [class*="st-key-xlamt-"] input {{ text-align: right; }}
     hr.sekat {{ border: 0; border-top: 3px solid #000; margin: 1.2rem 0; opacity: 1; }}
     [class*="st-key-kode-"] summary p {{ font-size: 1.4rem; font-weight: 700; }}
     [data-testid="stTable"] tbody tr:nth-child(even) {{ background: rgba(64,128,200,.16); }}
@@ -313,17 +343,25 @@ def copy_uraian():
     ss.ed_copy = None     # kosongkan pilihan agar bisa memilih lagi
 
 
-def code_select(title: str, kind: str, prefix: str):
+def code_select(title: str, kind: str, prefix: str, compact: bool = False):
+    """Pilihan kode. compact=True: tanpa label dan keterangan, untuk dipasang sebagai sel tabel."""
     codes = ds.list_codes(kind)
     options, labels = code_options(codes, st.session_state.get(f"{prefix}_cur_code"))
-    if not codes:
+    if not codes and not compact:
         st.info("Daftar kode masih kosong. Tambahkan lewat menu Daftar Kode, atau pilih “Lainnya”.")
     st.selectbox(title, options, index=None, key=f"{prefix}_code", format_func=labels.get,
                  placeholder="Ketik kode atau uraian…",
-                 on_change=autofill_uraian, args=(kind, prefix))
+                 on_change=autofill_uraian, args=(kind, prefix),
+                 label_visibility="collapsed" if compact else "visible")
     chosen = st.session_state.get(f"{prefix}_code")
-    if chosen and chosen != OTHER:
+    if chosen and chosen != OTHER and not compact:
         st.caption(labels[chosen])   # tampilkan utuh, kalau-kalau terpotong di kotak pilihan
+    return chosen, labels
+
+
+def tax_lines(e: dict) -> list:
+    """['PPN: Rp 110.000', 'PPh 23: Rp 5.000'] untuk satu entri."""
+    return [f"{TAXES[i]}: {ds.rupiah(v)}" for i, v in ds.entry_taxes(e).items()]
 
 
 def group_title(g: dict) -> str:
@@ -410,6 +448,30 @@ def default_date(period: str) -> date:
     return min(max(ds.now().date(), lo), hi)
 
 
+def money_text(n) -> str:
+    """1500000 -> '1.500.000' (kosong bila 0 atau tidak ada)."""
+    return f"{int(n):,}".replace(",", ".") if n else ""
+
+
+def fmt_amount(key: str):
+    """Rapikan angka yang diketik menjadi 1.500.000 begitu pindah kolom."""
+    ss = st.session_state
+    text = (ss[key] or "").strip()
+    if "," in text:          # desimal tidak diterima; dibiarkan agar terlihat, lalu ditolak saat simpan
+        return
+    digits = re.sub(r"\D", "", text)
+    ss[key] = money_text(int(digits)) if digits else ""
+
+
+def parse_amount(text: str):
+    """Teks -> angka bulat; 0 bila kosong; None bila tidak valid (mis. memakai koma)."""
+    text = (text or "").strip()
+    if "," in text:
+        return None
+    digits = re.sub(r"\D", "", text)
+    return int(digits) if digits else 0
+
+
 def init_entry_state(period: str, e: dict | None = None, keep_date: date | None = None):
     ss = st.session_state
     if e and e.get("tanggal"):
@@ -420,33 +482,56 @@ def init_entry_state(period: str, e: dict | None = None, keep_date: date | None 
     ss.ed_uraian = e["uraian"] if e else ""
     ss.ed_auto = ""
     ss.ed_copy = None
-    ss.ed_tax = TAXES[e["tax"]] if e and e["tax"] is not None else TAX_NONE
-    ss.ed_taxamt = int(e["tax_amt"]) if e else 0
-    ss.ed_jumlah = int(e["jumlah"]) if e else 0
+    taxes = ds.entry_taxes(e) if e else {}
+    for i in range(len(TAXES)):
+        ss[f"ed_tax{i}"] = money_text(taxes.get(i))
+    ss.ed_jumlah = money_text(e["jumlah"]) if e else ""
     ss.ed_cur_code = e["code"] if e and e["kind"] == "code" else None
 
 
 @st.dialog("Entri", width="large")
 def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
     ss = st.session_state
-    lo, hi = period_bounds(period)
-    lo, hi = min(lo, ss.ed_tanggal), max(hi, ss.ed_tanggal)   # jangan sampai tanggal lama keluar dari batas
-    st.columns([1, 2])[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
-                                     format="DD/MM/YYYY")
-    code_select("Kode Sub Kegiatan", "sub", "ed")
     old = ds.previous_uraian(division_id)
     if old:
         st.selectbox("Salin uraian dari entri sebelumnya (boleh dilewati)", list(old), index=None,
                      key="ed_copy", on_change=copy_uraian, placeholder="Ketik beberapa kata untuk mencari…",
                      format_func=lambda t: f"{t}   ({ds.format_date(old[t])})",
-                     help="Pilih uraian lama, lalu ubah bagian yang berbeda di kolom di bawah.")
-    st.text_area("Uraian Pengeluaran", key="ed_uraian",
-                 help="Terisi otomatis setelah memilih kode, dan masih bisa diubah.")
-    c1, c2, c3 = st.columns(3)
-    c1.selectbox("Pajak", [TAX_NONE] + TAXES, key="ed_tax")
-    c2.number_input("Nominal Pajak (Rp)", min_value=0, step=1000, format="%d", key="ed_taxamt")
-    c3.number_input("Jumlah (Rp)", min_value=0, step=1000, format="%d", key="ed_jumlah",
-                    help="Sebelum pajak")
+                     help="Pilih uraian lama, lalu ubah bagian yang berbeda di kolom URAIAN di bawah.")
+    lo, hi = period_bounds(period)
+    lo, hi = min(lo, ss.ed_tanggal), max(hi, ss.ed_tanggal)   # jangan sampai tanggal lama keluar dari batas
+
+    # Tampilan seperti lembar Excel: judul kolom yang sama dengan file Excel, satu kolom satu isian.
+    def header(widths, titles):
+        for c, t in zip(st.columns(widths), titles):
+            c.markdown(f'<div class="xlh">{t}</div>', unsafe_allow_html=True)
+
+    w1, w2 = [1.5, 2.6, 4.9], [1, 1, 1, 1, 1, 1, 1.4]
+    with st.container(key="xlsheet"):
+        header(w1, ["TANGGAL", "KODE REK SUB KEG", "URAIAN PENGELUARAN"])
+        c = st.container(key="xlrow1").columns(w1)
+        c[0].date_input("Tanggal Transaksi", key="ed_tanggal", min_value=lo, max_value=hi,
+                        format="DD/MM/YYYY", label_visibility="collapsed")
+        with c[1]:
+            chosen, labels = code_select("Kode Sub Kegiatan", "sub", "ed", compact=True)
+        c[2].text_area("Uraian Pengeluaran", key="ed_uraian", height=72, label_visibility="collapsed")
+
+        header(w2, [*TAXES, "JUMLAH"])
+        c = st.container(key="xlrow2").columns(w2)
+        for i, name in enumerate(TAXES):
+            with c[i].container(key=f"xlamt-{i}"):
+                st.text_input(name, key=f"ed_tax{i}", label_visibility="collapsed",
+                              on_change=fmt_amount, args=(f"ed_tax{i}",))
+        with c[6].container(key="xlamt-jumlah"):
+            st.text_input("Jumlah", key="ed_jumlah", label_visibility="collapsed",
+                          on_change=fmt_amount, args=("ed_jumlah",))
+    if chosen and chosen != OTHER:
+        st.caption(labels[chosen])   # kode lengkap dengan uraiannya, kalau-kalau terpotong di sel
+    elif not ds.list_codes("sub"):
+        st.info("Daftar kode masih kosong. Tambahkan lewat menu Daftar Kode, atau pilih “Lainnya”.")
+    st.caption("Kolom pajak boleh dikosongkan; isi lebih dari satu bila entri ini punya beberapa pajak. "
+               "JUMLAH diisi sebelum pajak.")
+
     b1, b2, b3 = st.columns(3)
     save = b1.button("Simpan", type="primary", width="stretch")
     save_more = b2.button("Simpan & tambah lagi", width="stretch") if ei is None else False
@@ -459,23 +544,27 @@ def entry_dialog(division_id: str, period: str, gi: int, ei: int | None):
             errs.append("Pilih kode sub kegiatan (atau “Lainnya”).")
         if not ss.ed_uraian.strip():
             errs.append("Uraian pengeluaran masih kosong.")
-        if ss.ed_jumlah <= 0:
-            errs.append("Jumlah belum diisi.")
-        if ss.ed_taxamt and ss.ed_tax == TAX_NONE:
-            errs.append("Nominal pajak diisi, tetapi jenis pajak belum dipilih.")
-        if ss.ed_tax != TAX_NONE and not ss.ed_taxamt:
-            errs.append("Jenis pajak dipilih, tetapi nominal pajak belum diisi.")
+        taxes = {}
+        for i, name in enumerate(TAXES):
+            v = parse_amount(ss[f"ed_tax{i}"])
+            if v is None:
+                errs.append(f"{name}: tulis angka bulat tanpa koma.")
+            elif v:
+                taxes[i] = v
+        jumlah = parse_amount(ss.ed_jumlah)
+        if jumlah is None:
+            errs.append("JUMLAH: tulis angka bulat tanpa koma.")
+        elif jumlah <= 0:
+            errs.append("JUMLAH belum diisi.")
         if errs:
             st.error("Periksa kembali:\n\n" + "\n".join(f"- {e}" for e in errs))
             return
-        has_tax = ss.ed_tax != TAX_NONE
         entry = {"kind": "other" if ss.ed_code == OTHER else "code",
                  "code": "" if ss.ed_code == OTHER else ss.ed_code,
                  "uraian": ss.ed_uraian.strip(),
                  "tanggal": ss.ed_tanggal.isoformat(),
-                 "tax": TAXES.index(ss.ed_tax) if has_tax else None,
-                 "tax_amt": int(ss.ed_taxamt) if has_tax else 0,
-                 "jumlah": int(ss.ed_jumlah)}
+                 "taxes": taxes,
+                 "jumlah": jumlah}
         r = ds.get_rincian(division_id, period)
         if ei is None:
             r["groups"][gi]["entries"].append(entry)
@@ -576,7 +665,7 @@ def edit_body(division_id: str, period: str, r: dict):
                 row[1].write(ds.format_date(e.get("tanggal")))
                 row[2].markdown(code_text(e, ds.list_codes("sub")))
                 row[3].write(e["uraian"])
-                row[4].write(f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–")
+                row[4].write("  \n".join(tax_lines(e)) or "–")
                 row[5].write(ds.rupiah(e["jumlah"]))
                 if row[6].button("Ubah", key=f"eedit-{gi}-{ei}", width="stretch"):
                     init_entry_state(period, e)
@@ -861,7 +950,7 @@ def show_details(r: dict):
                 "Tanggal": ds.format_date(e.get("tanggal")),
                 "Kode Sub Kegiatan": code_text(e, ds.list_codes("sub")),
                 "Uraian Pengeluaran": e["uraian"],
-                "Pajak": f"{TAXES[e['tax']]}: {ds.rupiah(e['tax_amt'])}" if e["tax"] is not None else "–",
+                "Pajak": "; ".join(tax_lines(e)) or "–",
                 "Jumlah": ds.rupiah(e["jumlah"]),
             })
         if rows:

@@ -17,8 +17,8 @@ Bentuk data yang dipakai app.py dan excel_export.py:
            "entries": [
                {"kind": "code" | "other", "code": "...", "uraian": "...",
                 "tanggal": "TTTT-BB-HH",  # tanggal transaksi
-                "tax": None | 0..5,       # indeks di TAXES
-                "tax_amt": int, "jumlah": int}
+                "taxes": {0: 110000, 3: 5000},  # {indeks di TAXES: nominal}; kosong = tanpa pajak
+                "jumlah": int}
            ]}
       ],
   }
@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-DATA_VERSION = 1   # naikkan bila fungsi di sini berubah cara pakainya; app.py memeriksanya saat mulai
+DATA_VERSION = 2   # naikkan bila fungsi di sini berubah cara pakainya; app.py memeriksanya saat mulai
 
 MONTHS_ID = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
              "Agustus", "September", "Oktober", "November", "Desember"]
@@ -210,7 +210,7 @@ _SCHEMA = [
     """CREATE TABLE IF NOT EXISTS entries (
          division_id TEXT NOT NULL, period TEXT NOT NULL, group_pos INTEGER NOT NULL, pos INTEGER NOT NULL,
          kind TEXT NOT NULL, code TEXT NOT NULL, uraian TEXT NOT NULL, tanggal TEXT,
-         tax INTEGER, tax_amt INTEGER NOT NULL, jumlah INTEGER NOT NULL,
+         tax INTEGER, tax_amt INTEGER NOT NULL, jumlah INTEGER NOT NULL, taxes TEXT,
          PRIMARY KEY (division_id, period, group_pos, pos))""",
     """CREATE TABLE IF NOT EXISTS shared_codes (
          kind TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
@@ -245,6 +245,28 @@ def _migrate_codes(db) -> None:
                 ("ALTER TABLE codes RENAME TO codes_lama", ())])
 
 
+def _migrate_taxes(db) -> None:
+    """Versi lama menyimpan satu pajak per entri (kolom tax dan tax_amt). Sekarang satu entri bisa
+    punya beberapa pajak, disimpan sebagai JSON di kolom taxes, mis. {"0": 110000, "3": 5000}."""
+    cols = [r[0] for r in db.query("SELECT name FROM pragma_table_info('entries')")]
+    if "taxes" in cols:
+        return
+    old = db.query("SELECT division_id, period, group_pos, pos, tax, tax_amt FROM entries "
+                   "WHERE tax IS NOT NULL AND tax_amt <> 0")
+    db.run([("ALTER TABLE entries ADD COLUMN taxes TEXT", ()),
+            *[("UPDATE entries SET taxes = ? WHERE division_id = ? AND period = ? AND group_pos = ? AND pos = ?",
+               (json.dumps({str(tax): amt}), d, p, g, pos)) for d, p, g, pos, tax, amt in old]])
+
+
+def entry_taxes(e: dict) -> dict:
+    """{indeks pajak: nominal} untuk satu entri, hanya yang bernilai (juga membaca bentuk lama tax/tax_amt)."""
+    if e.get("taxes") is not None:
+        return {int(k): int(v) for k, v in sorted(e["taxes"].items(), key=lambda kv: int(kv[0])) if v}
+    if e.get("tax") is not None and e.get("tax_amt"):
+        return {int(e["tax"]): int(e["tax_amt"])}
+    return {}
+
+
 def _db():
     """Koneksi database (dibuat sekali; tabel dibuat bila belum ada)."""
     global _conn
@@ -256,6 +278,7 @@ def _db():
                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "rincian_lokal.db"))
                 db.run([(sql, ()) for sql in _SCHEMA])
                 _migrate_codes(db)
+                _migrate_taxes(db)
                 _conn = db
     return _conn
 
@@ -312,13 +335,13 @@ def _load(where: str = "", args=()) -> list[dict]:
             f"SELECT division_id, period, pos, kind, code, uraian FROM groups {where} ORDER BY pos", args):
         if (d, p) in out:
             out[(d, p)]["groups"].append({"kind": kind, "code": code, "uraian": uraian, "entries": []})
-    for d, p, gpos, kind, code, uraian, tgl, tax, tax_amt, jumlah in db.query(
-            "SELECT division_id, period, group_pos, kind, code, uraian, tanggal, tax, tax_amt, jumlah "
+    for d, p, gpos, kind, code, uraian, tgl, taxes, jumlah in db.query(
+            "SELECT division_id, period, group_pos, kind, code, uraian, tanggal, taxes, jumlah "
             f"FROM entries {where} ORDER BY group_pos, pos", args):
         if (d, p) in out and gpos < len(out[(d, p)]["groups"]):
             out[(d, p)]["groups"][gpos]["entries"].append({
                 "kind": kind, "code": code, "uraian": uraian, "tanggal": tgl,
-                "tax": tax, "tax_amt": tax_amt, "jumlah": jumlah})
+                "taxes": {int(k): v for k, v in json.loads(taxes).items()} if taxes else {}, "jumlah": jumlah})
     return list(out.values())
 
 
@@ -349,9 +372,10 @@ def save_rincian(r: dict) -> None:
                       (d, p, gi, g["kind"], g["code"], g["uraian"])))
         for ei, e in enumerate(g["entries"]):
             stmts.append(("INSERT INTO entries (division_id, period, group_pos, pos, kind, code, uraian, tanggal, "
-                          "tax, tax_amt, jumlah) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          "tax, tax_amt, jumlah, taxes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                           (d, p, gi, ei, e["kind"], e["code"], e["uraian"], e.get("tanggal"),
-                           e.get("tax"), e.get("tax_amt", 0), e["jumlah"])))
+                           None, 0, e["jumlah"],   # kolom tax/tax_amt lama tidak dipakai lagi
+                           json.dumps({str(k): v for k, v in entry_taxes(e).items()}) or None)))
     _write(stmts)
 
 

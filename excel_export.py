@@ -28,6 +28,15 @@ ACC_RP = '_("Rp"* #,##0_);_("Rp"* (#,##0);_("Rp"* "-"_);_(@_)'
 WIDTHS = [6, 24, 62, 15, 15, 15, 15, 15, 15, 22, 16]   # kolom K = TANGGAL
 
 
+def _entry_taxes(e: dict) -> dict:
+    """{indeks pajak: nominal}; juga membaca bentuk lama (satu pajak: tax dan tax_amt)."""
+    if e.get("taxes") is not None:
+        return {int(k): int(v) for k, v in sorted(e["taxes"].items(), key=lambda kv: int(kv[0])) if v}
+    if e.get("tax") is not None and e.get("tax_amt"):
+        return {int(e["tax"]): int(e["tax_amt"])}
+    return {}
+
+
 def _style_row(ws, r, top, bottom):
     for c in range(1, 12):
         cell = ws.cell(row=r, column=c)
@@ -94,8 +103,8 @@ def _fill_sheet(ws, rincian: dict) -> None:
             ws.cell(row=r, column=2, value="" if e["kind"] == "other" else e["code"]).alignment = Alignment(
                 horizontal="center", vertical="center")
             ws.cell(row=r, column=3, value=e["uraian"]).alignment = Alignment(vertical="center", wrap_text=True)
-            if e.get("tax") is not None:
-                ws.cell(row=r, column=4 + e["tax"], value=e["tax_amt"])
+            for idx, amt in _entry_taxes(e).items():   # tiap pajak di kolomnya sendiri
+                ws.cell(row=r, column=4 + idx, value=amt)
             ws.cell(row=r, column=10, value=e["jumlah"])
             if e.get("tanggal"):   # tanggal asli (bukan teks), supaya bisa diurutkan dan disaring di Excel
                 ws.cell(row=r, column=11, value=date.fromisoformat(e["tanggal"]))
