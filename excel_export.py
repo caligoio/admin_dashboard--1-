@@ -12,11 +12,19 @@ from datetime import date
 from io import BytesIO
 
 from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.properties import PageSetupProperties
 
-# Urutan sesuai kolom pajak di template (kolom D sampai I)
-TAXES = ["PPN", "PPh21", "PPh 22", "PPh 23", "Zakat", "Infaq"]
+# Nama pajak. Nomor urut (indeks) di daftar ini TERSIMPAN di database, jadi jangan diubah urutannya;
+# pajak baru ditambahkan di paling akhir.
+TAXES = ["PPN", "PPh21", "PPh 22", "PPh 23", "Zakat", "Infaq", "PPh 4(2)"]
+# Urutan tampil di formulir dan kolom Excel (kolom D dan seterusnya): PPh 4(2) di antara PPh 23 dan Zakat.
+TAX_ORDER = [0, 1, 2, 3, 6, 4, 5]
+
+N_TAX = len(TAXES)
+COL_JUMLAH = 4 + N_TAX          # kolom setelah kolom pajak
+COL_TANGGAL = COL_JUMLAH + 1
 
 FONT = Font(name="Bookman Old Style", size=10, bold=True)
 THIN = Side(style="thin", color="000000")
@@ -25,7 +33,7 @@ RED = PatternFill(fill_type="solid", fgColor="FF0000")
 HATCH = PatternFill(fill_type="lightUp", fgColor="808080", bgColor="FFFFFF")
 ACC_TAX = '_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)'
 ACC_RP = '_("Rp"* #,##0_);_("Rp"* (#,##0);_("Rp"* "-"_);_(@_)'
-WIDTHS = [6, 24, 62, 15, 15, 15, 15, 15, 15, 22, 16]   # kolom K = TANGGAL
+WIDTHS = [6, 24, 62] + [15] * N_TAX + [22, 16]   # lebar kolom: ..., JUMLAH, TANGGAL
 
 
 def _entry_taxes(e: dict) -> dict:
@@ -38,25 +46,25 @@ def _entry_taxes(e: dict) -> dict:
 
 
 def _style_row(ws, r, top, bottom):
-    for c in range(1, 12):
+    for c in range(1, COL_TANGGAL + 1):
         cell = ws.cell(row=r, column=c)
         cell.font = FONT
         cell.border = Border(left=THIN, right=THIN, top=top, bottom=bottom)
-        if 4 <= c <= 9:
+        if 4 <= c < COL_JUMLAH:
             cell.number_format = ACC_TAX
-        if c == 10:
+        if c == COL_JUMLAH:
             cell.number_format = ACC_RP
-        if c == 11:
+        if c == COL_TANGGAL:
             cell.number_format = "dd/mm/yyyy"
 
 
 def _fill_sheet(ws, rincian: dict) -> None:
     """Isi satu tab. rincian = {"groups": [{"kind", "code", "uraian", "entries": [...]}, ...]}"""
     for i, w in enumerate(WIDTHS, start=1):
-        ws.column_dimensions[chr(64 + i)].width = w
+        ws.column_dimensions[get_column_letter(i)].width = w
 
     # Header
-    headers = ["No.", "Kode Rek\nSub Keg", "URAIAN PENGELUARAN", *TAXES, "JUMLAH", "TANGGAL"]
+    headers = ["No.", "Kode Rek\nSub Keg", "URAIAN PENGELUARAN", *[TAXES[i] for i in TAX_ORDER], "JUMLAH", "TANGGAL"]
     for c, text in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=c, value=text)
         cell.font = FONT
@@ -74,7 +82,7 @@ def _fill_sheet(ws, rincian: dict) -> None:
         if gi > 0:
             r += 1
             _style_row(ws, r, DOT, DOT)
-            for c in range(1, 12):
+            for c in range(1, COL_TANGGAL + 1):
                 ws.cell(row=r, column=c).fill = HATCH
             ws.row_dimensions[r].height = 7
 
@@ -88,7 +96,7 @@ def _fill_sheet(ws, rincian: dict) -> None:
         ws.cell(row=p, column=3, value=g["uraian"])
         ws.cell(row=p, column=2).alignment = Alignment(horizontal="center", vertical="center")
         ws.cell(row=p, column=3).alignment = Alignment(vertical="center", wrap_text=True)
-        for c in [1] + list(range(4, 11)):
+        for c in [1] + list(range(4, COL_JUMLAH + 1)):
             ws.cell(row=p, column=c).alignment = Alignment(vertical="center")
         if g["kind"] == "other":
             ws.cell(row=p, column=2).fill = RED
@@ -104,18 +112,19 @@ def _fill_sheet(ws, rincian: dict) -> None:
                 horizontal="center", vertical="center")
             ws.cell(row=r, column=3, value=e["uraian"]).alignment = Alignment(vertical="center", wrap_text=True)
             for idx, amt in _entry_taxes(e).items():   # tiap pajak di kolomnya sendiri
-                ws.cell(row=r, column=4 + idx, value=amt)
-            ws.cell(row=r, column=10, value=e["jumlah"])
+                ws.cell(row=r, column=4 + TAX_ORDER.index(idx), value=amt)
+            ws.cell(row=r, column=COL_JUMLAH, value=e["jumlah"])
             if e.get("tanggal"):   # tanggal asli (bukan teks), supaya bisa diurutkan dan disaring di Excel
-                ws.cell(row=r, column=11, value=date.fromisoformat(e["tanggal"]))
-            for c in range(4, 11):
+                ws.cell(row=r, column=COL_TANGGAL, value=date.fromisoformat(e["tanggal"]))
+            for c in range(4, COL_JUMLAH + 1):
                 ws.cell(row=r, column=c).alignment = Alignment(vertical="center")
-            ws.cell(row=r, column=11).alignment = Alignment(horizontal="center", vertical="center")
+            ws.cell(row=r, column=COL_TANGGAL).alignment = Alignment(horizontal="center", vertical="center")
             if e["kind"] == "other":
                 ws.cell(row=r, column=2).fill = RED
 
         last = r
-        ws.cell(row=p, column=10, value=f"=SUM(J{first}:J{last})" if last >= first else 0)
+        JL = get_column_letter(COL_JUMLAH)
+        ws.cell(row=p, column=COL_JUMLAH, value=f"=SUM({JL}{first}:{JL}{last})" if last >= first else 0)
 
     last_data = r
 
@@ -125,11 +134,11 @@ def _fill_sheet(ws, rincian: dict) -> None:
     ws.row_dimensions[r].height = 26
     ws.cell(row=r, column=1, value="JUMLAH").alignment = Alignment(horizontal="center", vertical="center")
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
-    for c in range(4, 10):
-        col = chr(64 + c)
+    for c in range(4, COL_JUMLAH):
+        col = get_column_letter(c)
         cell = ws.cell(row=r, column=c, value=f"=SUM({col}2:{col}{last_data})" if parent_rows else 0)
         cell.alignment = Alignment(vertical="center")
-    ws.cell(row=r, column=10, value="=" + "+".join(f"J{x}" for x in parent_rows) if parent_rows else 0).alignment = Alignment(
+    ws.cell(row=r, column=COL_JUMLAH, value="=" + "+".join(f"{get_column_letter(COL_JUMLAH)}{x}" for x in parent_rows) if parent_rows else 0).alignment = Alignment(
         vertical="center")
 
     ws.page_setup.orientation = "landscape"
